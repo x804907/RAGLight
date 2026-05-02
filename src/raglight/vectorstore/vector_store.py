@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, List, Dict, Optional
+import hashlib
 import os
 import logging
 from langchain_core.documents import Document
@@ -14,6 +15,15 @@ from ..config.settings import Settings
 from .bm25_index import BM25Index
 
 logger = logging.getLogger(__name__)
+
+
+def _doc_hash(doc: Document) -> str:
+    """
+    Generate a stable hash for a Document based on its full content.
+    Used for deduplication in RRF fusion.
+    """
+    content = doc.page_content or ""
+    return hashlib.md5(content.encode("utf-8")).hexdigest()
 
 
 class VectorStore(ABC):
@@ -74,12 +84,23 @@ class VectorStore(ABC):
     def _rrf(
         self, ranked_lists: List[List[Document]], k_rrf: int = 60
     ) -> List[Document]:
+        """
+        Reciprocal Rank Fusion with proper deduplication using full content hash.
+        
+        Args:
+            ranked_lists: List of ranked document lists (e.g., from semantic and BM25)
+            k_rrf: RRF parameter (default: 60)
+            
+        Returns:
+            Merged and reranked list of Documents with deduplication based on full content.
+        """
         scores: Dict[str, float] = {}
         doc_map: Dict[str, Document] = {}
+        rank_by_key: Dict[str, List[int]] = {}
         
-        for ranked in ranked_lists:
+        for list_idx, ranked in enumerate(ranked_lists):
             for rank, doc in enumerate(ranked):
-                key = doc.page_content[:200]
+                key = _doc_hash(doc)
                 rrf_score = 1 / (k_rrf + rank + 1)
                 
                 if key in scores:
@@ -93,8 +114,13 @@ class VectorStore(ABC):
                         retrieval_stages.append(current_stage)
                     merged_metadata["retrieval_stages"] = retrieval_stages
                     
+                    ranks = rank_by_key.get(key, [])
+                    ranks.append((list_idx, rank))
+                    rank_by_key[key] = ranks
+                    
                     merged_metadata.update(doc.metadata)
                     merged_metadata["rrf_combined_score"] = scores[key]
+                    merged_metadata["rrf_ranks"] = ranks
                     merged_metadata["retrieval_stage"] = "hybrid"
                     doc_map[key] = Document(
                         page_content=existing_doc.page_content,
@@ -102,8 +128,11 @@ class VectorStore(ABC):
                     )
                 else:
                     scores[key] = rrf_score
+                    rank_by_key[key] = [(list_idx, rank)]
+                    
                     new_metadata = dict(doc.metadata) if doc.metadata else {}
                     new_metadata["rrf_score"] = rrf_score
+                    new_metadata["rrf_ranks"] = [(list_idx, rank)]
                     
                     retrieval_stage = new_metadata.get("retrieval_stage", "unknown")
                     new_metadata["retrieval_stages"] = [retrieval_stage]
@@ -116,7 +145,7 @@ class VectorStore(ABC):
         
         sorted_keys = sorted(scores, key=scores.__getitem__, reverse=True)
         result = [doc_map[k] for k in sorted_keys]
-        logger.info(f"RRF fusion: merged {len(ranked_lists)} ranked lists into {len(result)} unique documents")
+        logger.info(f"RRF fusion: merged {len(ranked_lists)} ranked lists into {len(result)} unique documents (deduplicated by full content hash)")
         return result
 
     def _hybrid_search(

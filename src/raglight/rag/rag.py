@@ -64,14 +64,14 @@ class RAGResult:
         reformulated_question (Optional[str]): The reformulated question if query rewriting was used.
         original_question (str): The original user question.
         has_evidence (bool): Whether relevant evidence was found in the knowledge base.
-        error_message (Optional[str]): Error message if any stage failed and fallback was used.
+        error_messages (List[str]): List of error messages from all stages that failed.
     """
     answer: str
     retrieved_docs: List[RetrievedDocument] = field(default_factory=list)
     reformulated_question: Optional[str] = None
     original_question: str = ""
     has_evidence: bool = True
-    error_message: Optional[str] = None
+    error_messages: List[str] = field(default_factory=list)
 
 
 class State(TypedDict):
@@ -84,7 +84,7 @@ class State(TypedDict):
         answer (str): The generated answer based on the input question and context.
         history (List[Dict[str, str]]): The history of the conversation.
         reformulated_question (Optional[str]): The reformulated question if query rewriting was used.
-        error_message (Optional[str]): Error message if any stage failed.
+        error_messages (List[str]): Accumulated error messages from all stages.
     """
 
     question: str
@@ -92,7 +92,7 @@ class State(TypedDict):
     context: List[Document] = []
     history: List[Dict[str, str]] = []
     reformulated_question: Optional[str] = None
-    error_message: Optional[str] = None
+    error_messages: List[str] = []
 
 
 class RAG:
@@ -165,13 +165,17 @@ class RAG:
             Dict[str, Any]: Updated state with the reformulated question and reformulated_question field.
         """
         original_question = state["question"]
+        existing_errors = state.get("error_messages", [])
         
         if not state["history"]:
             logger.info("No conversation history, skipping query reformulation")
-            return {
+            result = {
                 "question": original_question,
                 "reformulated_question": None
             }
+            if existing_errors:
+                result["error_messages"] = existing_errors
+            return result
 
         try:
             history_text = "\n".join(
@@ -189,23 +193,34 @@ class RAG:
             
             if not reformulated_question or len(reformulated_question) < 3:
                 logger.warning(f"Reformulated question is empty or too short: '{reformulated_question}', using original")
-                return {
+                result = {
                     "question": original_question,
                     "reformulated_question": None
                 }
+                if existing_errors:
+                    result["error_messages"] = existing_errors
+                return result
             
             logger.info(f"Query reformulated: '{original_question}' -> '{reformulated_question}'")
-            return {
+            result = {
                 "question": reformulated_question,
                 "reformulated_question": reformulated_question
             }
+            if existing_errors:
+                result["error_messages"] = existing_errors
+            return result
             
         except Exception as e:
-            logger.error(f"Query reformulation failed, using original question. Error: {e}")
+            error_msg = f"[Reformulation] Query rewrite failed: {str(e)}"
+            logger.error(f"{error_msg}, using original question")
+            
+            new_errors = list(existing_errors)
+            new_errors.append(error_msg)
+            
             return {
                 "question": original_question,
                 "reformulated_question": None,
-                "error_message": f"Reformulation failed: {str(e)}"
+                "error_messages": new_errors
             }
 
     def _retrieve(self, state: State) -> Dict[str, Any]:
@@ -219,6 +234,8 @@ class RAG:
             Dict[str, Any]: A dictionary containing the retrieved documents under the key 'context'.
         """
         question = state["question"]
+        existing_errors = state.get("error_messages", [])
+        
         try:
             retrieved_docs = self.vector_store.similarity_search(
                 question, k=self.k
@@ -229,17 +246,25 @@ class RAG:
             else:
                 logger.info(f"Retrieved {len(retrieved_docs)} documents for query: '{question}'")
                 
-            return {
+            result = {
                 "context": retrieved_docs, 
                 "question": question
             }
+            if existing_errors:
+                result["error_messages"] = existing_errors
+            return result
             
         except Exception as e:
-            logger.error(f"Retrieval failed for query: '{question}'. Error: {e}")
+            error_msg = f"[Retrieval] Vector search failed: {str(e)}"
+            logger.error(f"{error_msg}, query: '{question}'")
+            
+            new_errors = list(existing_errors)
+            new_errors.append(error_msg)
+            
             return {
                 "context": [],
                 "question": question,
-                "error_message": f"Retrieval failed: {str(e)}"
+                "error_messages": new_errors
             }
 
     def _build_prompt(self, state: Dict) -> str:
@@ -305,41 +330,68 @@ You are an evidence-based assistant. Your answers MUST be strictly based on the 
 ## Final Answer (based only on the context):
 """
 
-    def _generate_graph(self, state: Dict[str, List[Document]]) -> Dict[str, str]:
+    def _generate_graph(self, state: Dict[str, Any]) -> Dict[str, Any]:
         """
         Generates an answer based on the input question and retrieved context.
 
         Args:
-            state (Dict[str, List[Document]]): A dictionary containing:
+            state: A dictionary containing:
                 - 'question': The input question.
                 - 'context': The list of retrieved documents.
+                - 'error_messages': Optional accumulated error messages.
 
         Returns:
-            Dict[str, str]: A dictionary containing the generated answer under the key 'answer'.
+            Dict containing 'answer' and optionally 'error_messages'.
         """
-        prompt = self._build_prompt(state)
-        response = self.llm.generate({"question": prompt, "history": state["history"]})
-        return {"answer": response}
+        existing_errors = state.get("error_messages", [])
+        question = state["question"]
+        
+        try:
+            prompt = self._build_prompt(state)
+            response = self.llm.generate({"question": prompt, "history": state["history"]})
+            
+            result = {"answer": response}
+            if existing_errors:
+                result["error_messages"] = existing_errors
+            return result
+            
+        except Exception as e:
+            error_msg = f"[Generation] LLM call failed: {str(e)}"
+            logger.error(f"{error_msg}, question: '{question}'")
+            
+            fallback_answer = "无法根据知识库中的内容回答此问题。处理过程中发生错误。"
+            
+            new_errors = list(existing_errors)
+            new_errors.append(error_msg)
+            
+            return {
+                "answer": fallback_answer,
+                "error_messages": new_errors
+            }
 
-    def _rerank(self, state: Dict[str, List[Document]]) -> Dict[str, List[Document]]:
+    def _rerank(self, state: Dict[str, Any]) -> Dict[str, Any]:
         """
         Reranks the retrieved documents based on the cross-encoder model.
         Preserves original metadata and adds rerank scores.
 
         Args:
-            state (Dict[str, List[Document]]): A dictionary containing the list of retrieved documents under the key 'context'.
+            state: A dictionary containing 'context', 'question', and optionally 'error_messages'.
 
         Returns:
-            Dict[str, List[Document]]: A dictionary containing the reranked documents under the key 'context'.
+            Dict containing 'context', 'question', and optionally 'error_messages'.
         """
-        try:
-            question = state["question"]
-            docs = state["context"]
-            
-            if not docs:
-                logger.warning("No documents to rerank, returning empty context")
-                return {"context": [], "question": state["question"]}
+        question = state["question"]
+        existing_errors = state.get("error_messages", [])
+        docs = state.get("context", [])
+        
+        if not docs:
+            logger.warning("No documents to rerank, returning empty context")
+            result = {"context": [], "question": question}
+            if existing_errors:
+                result["error_messages"] = existing_errors
+            return result
 
+        try:
             doc_texts = [doc.page_content for doc in docs]
             top_k = max(1, int(self.k / 4))
 
@@ -367,12 +419,24 @@ You are an evidence-based assistant. Your answers MUST be strictly based on the 
                 ))
 
             logger.info(f"Rerank: {len(docs)} -> {len(ranked_docs)} documents preserved with metadata")
+            
+            result = {"context": ranked_docs, "question": question}
+            if existing_errors:
+                result["error_messages"] = existing_errors
+            return result
 
         except Exception as e:
-            logger.error(f"Reranking failed, falling back to original context. Error: {e}")
-            ranked_docs = state["context"]
-
-        return {"context": ranked_docs, "question": state["question"]}
+            error_msg = f"[Rerank] Cross-encoder failed: {str(e)}"
+            logger.error(f"{error_msg}, falling back to original context")
+            
+            new_errors = list(existing_errors)
+            new_errors.append(error_msg)
+            
+            return {
+                "context": docs,
+                "question": question,
+                "error_messages": new_errors
+            }
 
     def _createGraph(self) -> Any:
         """
@@ -461,7 +525,7 @@ You are an evidence-based assistant. Your answers MUST be strictly based on the 
             answer = response["answer"]
             context_docs = response.get("context", [])
             reformulated_question = response.get("reformulated_question")
-            error_message = response.get("error_message")
+            error_messages = response.get("error_messages", [])
 
             retrieved_docs = [
                 RetrievedDocument.from_langchain_doc(doc) for doc in context_docs
@@ -482,11 +546,12 @@ You are an evidence-based assistant. Your answers MUST be strictly based on the 
                 reformulated_question=reformulated_question,
                 original_question=original_question,
                 has_evidence=has_evidence,
-                error_message=error_message,
+                error_messages=list(error_messages),
             )
 
         except Exception as e:
-            logger.error(f"RAG pipeline failed for question: '{question}'. Error: {e}")
+            error_msg = f"[Pipeline] Unhandled exception: {str(e)}"
+            logger.error(f"{error_msg}, question: '{question}'")
             
             fallback_answer = "无法根据知识库中的内容回答此问题。处理过程中发生错误。"
             
@@ -503,7 +568,7 @@ You are an evidence-based assistant. Your answers MUST be strictly based on the 
                 reformulated_question=None,
                 original_question=original_question,
                 has_evidence=False,
-                error_message=f"Pipeline failed: {str(e)}",
+                error_messages=[error_msg],
             )
 
     def generate_streaming(self, question: str) -> Iterable[str]:
