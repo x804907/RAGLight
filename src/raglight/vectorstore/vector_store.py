@@ -1,17 +1,31 @@
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, List, Dict, Optional
+from typing import Any, List, Dict, Optional, Tuple
 import os
 import logging
 from langchain_core.documents import Document
 import copy
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import uuid
 
 from ..document_processing.document_processor import DocumentProcessor
 from ..document_processing.document_processor_factory import DocumentProcessorFactory
 from ..embeddings.embeddings_model import EmbeddingsModel
 from ..config.settings import Settings
 from .bm25_index import BM25Index
+from .incremental_manifest import IncrementalManifest, IngestionPlan
+
+
+@dataclass
+class IngestionResult:
+    """Result of an ingestion operation."""
+    files_added: int = 0
+    files_updated: int = 0
+    files_deleted: int = 0
+    files_unchanged: int = 0
+    used_incremental: bool = True
+    fallback_reason: Optional[str] = None
 
 
 class VectorStore(ABC):
@@ -38,6 +52,26 @@ class VectorStore(ABC):
         self.search_type = search_type
         self.alpha = alpha
         self._bm25 = BM25Index()
+        self._manifest: Optional[IncrementalManifest] = None
+
+    def _get_manifest(self) -> Optional[IncrementalManifest]:
+        """Get or create the manifest for incremental indexing."""
+        if self._manifest is not None:
+            return self._manifest
+        
+        collection_name = getattr(self, "collection_name", None)
+        if not collection_name or not self.persist_directory:
+            return None
+        
+        try:
+            self._manifest = IncrementalManifest(
+                persist_directory=self.persist_directory,
+                collection_name=collection_name,
+            )
+            return self._manifest
+        except Exception as e:
+            logging.warning(f"⚠️ Failed to create manifest: {e}")
+            return None
 
     # ------------------------------------------------------------------
     # BM25 / hybrid helpers (shared across all backends)
@@ -52,6 +86,14 @@ class VectorStore(ABC):
     def _update_bm25(self, documents: List[Document]) -> None:
         texts = [doc.page_content for doc in documents]
         self._bm25.add_documents(texts)
+        bm25_path = self._bm25_path()
+        if bm25_path:
+            self._bm25.save(bm25_path)
+
+    def _remove_from_bm25(self, documents: List[Document]) -> None:
+        """Remove documents from BM25 index."""
+        texts = [doc.page_content for doc in documents]
+        self._bm25.remove_documents(texts)
         bm25_path = self._bm25_path()
         if bm25_path:
             self._bm25.save(bm25_path)
@@ -101,11 +143,23 @@ class VectorStore(ABC):
         pass
 
     @abstractmethod
-    def add_documents(self, documents: List[Document]) -> None:
+    def add_documents(self, documents: List[Document]) -> List[str]:
+        """
+        Add documents to the vector store.
+        
+        Returns:
+            List of document IDs that were added.
+        """
         pass
 
     @abstractmethod
-    def add_class_documents(self, documents: List[Document]) -> None:
+    def add_class_documents(self, documents: List[Document]) -> List[str]:
+        """
+        Add class documents to the vector store.
+        
+        Returns:
+            List of document IDs that were added.
+        """
         pass
 
     @abstractmethod
@@ -116,6 +170,45 @@ class VectorStore(ABC):
 
     @abstractmethod
     def get_available_collections(self) -> List[str]:
+        pass
+
+    @abstractmethod
+    def delete_documents_by_source(self, source: str) -> int:
+        """
+        Delete all documents from the vector store where metadata.source == source.
+        
+        Args:
+            source: The source file path to match.
+            
+        Returns:
+            Number of documents deleted.
+        """
+        pass
+
+    @abstractmethod
+    def delete_class_documents_by_source(self, source: str) -> int:
+        """
+        Delete all class documents from the vector store where metadata.source == source.
+        
+        Args:
+            source: The source file path to match.
+            
+        Returns:
+            Number of documents deleted.
+        """
+        pass
+
+    @abstractmethod
+    def get_documents_by_source(self, source: str) -> List[Document]:
+        """
+        Get all documents from the vector store where metadata.source == source.
+        
+        Args:
+            source: The source file path to match.
+            
+        Returns:
+            List of matching documents.
+        """
         pass
 
     # ------------------------------------------------------------------
@@ -157,19 +250,13 @@ class VectorStore(ABC):
             logging.warning(f"⚠️ Error processing {file_path}: {e}")
             return [], []
 
-    def ingest(self, data_path: str, ignore_folders: List[str] = None) -> None:
-        if not os.path.isdir(data_path):
-            logging.error(f"Provided data_path '{data_path}' is not a valid directory.")
-            return
-
-        if ignore_folders is None:
-            ignore_folders = Settings.DEFAULT_IGNORE_FOLDERS
-
+    def _list_files_to_process(
+        self, data_path: str, ignore_folders: List[str]
+    ) -> List[str]:
+        """List all files that should be processed for ingestion."""
         factory = DocumentProcessorFactory(custom_processors=self.custom_processors)
-
-        logging.info(f"⏳ Starting ingestion from '{data_path}'...")
-
         files_to_process = []
+        
         for root, dirs, files in os.walk(data_path, topdown=True):
             dirs[:] = [
                 d
@@ -180,17 +267,34 @@ class VectorStore(ABC):
                 file_path = os.path.join(root, file)
                 processor = factory.get_processor(file_path)
                 if processor:
-                    logging.info(
-                        f"  -> Queuing '{file_path}' with {processor.__class__.__name__}"
-                    )
-                    files_to_process.append((file_path, processor))
+                    files_to_process.append(file_path)
+        
+        return files_to_process
 
+    def _ingest_full(
+        self,
+        data_path: str,
+        ignore_folders: List[str],
+    ) -> IngestionResult:
+        """
+        Perform a full (non-incremental) ingestion.
+        
+        This is the fallback when incremental indexing fails or is disabled.
+        """
+        logging.info("🔄 Performing full ingestion...")
+        
+        factory = DocumentProcessorFactory(custom_processors=self.custom_processors)
+        files_to_process = self._list_files_to_process(data_path, ignore_folders)
+        
+        logging.info(f"⏳ Found {len(files_to_process)} files to process")
+        
+        processed_count = 0
         with ThreadPoolExecutor(max_workers=4) as executor:
             futures = [
                 executor.submit(
                     self._process_file, file_path, factory, self._flatten_metadata
                 )
-                for file_path, _ in files_to_process
+                for file_path in files_to_process
             ]
 
             for future in as_completed(futures):
@@ -198,12 +302,181 @@ class VectorStore(ABC):
                     chunks, classes = future.result()
                     if chunks:
                         self.add_documents(chunks)
+                        processed_count += 1
                     if classes:
                         self.add_class_documents(classes)
                 except Exception as e:
                     logging.warning(f"⚠️ Future raised an exception: {e}")
 
-        logging.info("🎉 Ingestion process completed successfully!")
+        manifest = self._get_manifest()
+        if manifest:
+            manifest.mark_full_index_completed()
+            manifest.save()
+
+        logging.info(f"🎉 Full ingestion completed: {processed_count} files processed")
+        return IngestionResult(
+            files_added=processed_count,
+            files_updated=0,
+            files_deleted=0,
+            files_unchanged=0,
+            used_incremental=False,
+        )
+
+    def _ingest_incremental(
+        self,
+        data_path: str,
+        ignore_folders: List[str],
+    ) -> IngestionResult:
+        """
+        Perform incremental ingestion.
+        
+        Only processes files that have been added, modified, or deleted since last ingestion.
+        """
+        manifest = self._get_manifest()
+        if not manifest:
+            raise ValueError("Manifest not available for incremental indexing")
+
+        factory = DocumentProcessorFactory(custom_processors=self.custom_processors)
+        current_files = self._list_files_to_process(data_path, ignore_folders)
+
+        plan = manifest.plan_ingestion(current_files)
+        result = IngestionResult()
+
+        files_to_delete = plan.files_to_delete
+        files_to_process = plan.files_to_add + plan.files_to_update
+
+        result.files_unchanged = len(plan.files_unchanged)
+        result.files_deleted = len(files_to_delete)
+
+        if files_to_delete:
+            logging.info(f"🗑️ Removing {len(files_to_delete)} deleted files from index...")
+            for file_path in files_to_delete:
+                record = manifest.remove_record(file_path)
+                if record:
+                    try:
+                        deleted_count = self.delete_documents_by_source(file_path)
+                        deleted_class_count = self.delete_class_documents_by_source(file_path)
+                        logging.info(
+                            f"  -> Removed {deleted_count} chunks and {deleted_class_count} class chunks for: {file_path}"
+                        )
+                    except Exception as e:
+                        logging.warning(
+                            f"⚠️ Failed to delete documents for {file_path}: {e}"
+                        )
+
+        if files_to_process:
+            logging.info(
+                f"⏳ Processing {len(files_to_process)} files "
+                f"({len(plan.files_to_add)} new, {len(plan.files_to_update)} updated)..."
+            )
+
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                future_to_file = {
+                    executor.submit(
+                        self._process_file, file_path, factory, self._flatten_metadata
+                    ): file_path
+                    for file_path in files_to_process
+                }
+
+                for future in as_completed(future_to_file):
+                    file_path = future_to_file[future]
+                    try:
+                        chunks, classes = future.result()
+                        
+                        if file_path in plan.files_to_update:
+                            try:
+                                self.delete_documents_by_source(file_path)
+                                self.delete_class_documents_by_source(file_path)
+                            except Exception as e:
+                                logging.warning(
+                                    f"⚠️ Failed to remove old version of {file_path}: {e}"
+                                )
+
+                        chunk_ids = []
+                        class_chunk_ids = []
+
+                        if chunks:
+                            chunk_ids = self.add_documents(chunks)
+                        if classes:
+                            class_chunk_ids = self.add_class_documents(classes)
+
+                        manifest.update_record(
+                            file_path=file_path,
+                            chunk_ids=chunk_ids,
+                            class_chunk_ids=class_chunk_ids,
+                        )
+
+                        if file_path in plan.files_to_add:
+                            result.files_added += 1
+                        else:
+                            result.files_updated += 1
+
+                        logging.info(f"✅ Processed: {file_path}")
+
+                    except Exception as e:
+                        logging.error(f"❌ Failed to process {file_path}: {e}")
+                        raise
+
+        manifest.save()
+
+        logging.info(
+            f"🎉 Incremental ingestion completed: "
+            f"{result.files_added} added, {result.files_updated} updated, "
+            f"{result.files_deleted} deleted, {result.files_unchanged} unchanged"
+        )
+
+        return result
+
+    def ingest(
+        self,
+        data_path: str,
+        ignore_folders: List[str] = None,
+        incremental: bool = True,
+    ) -> IngestionResult:
+        """
+        Ingest documents from a directory.
+        
+        Args:
+            data_path: Path to directory containing documents to ingest.
+            ignore_folders: List of folder names to ignore.
+            incremental: Whether to use incremental indexing (default: True).
+                If True, only processes changed files since last ingestion.
+                If False, performs full reindexing.
+        
+        Returns:
+            IngestionResult with statistics about the ingestion.
+        """
+        if not os.path.isdir(data_path):
+            logging.error(f"Provided data_path '{data_path}' is not a valid directory.")
+            return IngestionResult()
+
+        if ignore_folders is None:
+            ignore_folders = Settings.DEFAULT_IGNORE_FOLDERS
+
+        logging.info(f"⏳ Starting ingestion from '{data_path}'...")
+
+        if not incremental:
+            return self._ingest_full(data_path, ignore_folders)
+
+        try:
+            result = self._ingest_incremental(data_path, ignore_folders)
+            result.used_incremental = True
+            return result
+        except Exception as e:
+            fallback_reason = f"Incremental indexing failed: {e}"
+            logging.warning(
+                f"⚠️ {fallback_reason}\n"
+                f"   Falling back to full reindexing..."
+            )
+
+            try:
+                result = self._ingest_full(data_path, ignore_folders)
+                result.fallback_reason = fallback_reason
+                result.used_incremental = False
+                return result
+            except Exception as full_e:
+                logging.error(f"❌ Full ingestion also failed: {full_e}")
+                raise
 
     def _flatten_metadata(self, documents: List[Document]) -> List[Document]:
         cloned_documents = copy.deepcopy(documents)

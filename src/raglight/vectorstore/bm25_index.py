@@ -1,8 +1,9 @@
 from __future__ import annotations
 import json
+import logging
 import re
 from pathlib import Path
-from typing import List, Tuple, Optional
+from typing import List, Tuple, Optional, Set
 
 from rank_bm25 import BM25Okapi
 
@@ -26,6 +27,30 @@ class BM25Index:
     def add_documents(self, texts: List[str]) -> None:
         self.corpus.extend(texts)
         self._rebuild()
+
+    def remove_documents(self, texts_to_remove: List[str]) -> None:
+        """
+        Remove documents from the BM25 index.
+        
+        Note: This removes exact matches. For incremental indexing,
+        it's better to rebuild from the vector store when possible.
+        """
+        if not texts_to_remove:
+            return
+        
+        remove_set: Set[str] = set(texts_to_remove)
+        new_corpus = [text for text in self.corpus if text not in remove_set]
+        
+        removed_count = len(self.corpus) - len(new_corpus)
+        if removed_count > 0:
+            self.corpus = new_corpus
+            self._rebuild()
+            logging.info(f"🗑️ Removed {removed_count} documents from BM25 index")
+
+    def clear(self) -> None:
+        """Clear all documents from the index."""
+        self.corpus = []
+        self._bm25 = None
 
     def search(self, query: str, k: int) -> List[Tuple[int, float]]:
         if not self._bm25 or not self.corpus:

@@ -87,36 +87,15 @@ class ChromaVS(VectorStore):
         if texts:
             self._bm25.add_documents(texts)
 
-    @override
-    def add_documents(self, documents: List[Document]) -> None:
-        if not documents:
-            return
-
-        logging.info(
-            f"⏳ Adding {len(documents)} document chunks to ChromaDB collection '{self.collection.name}'..."
-        )
-
-        self._add_docs_to_collection(self.collection, documents)
-        self._update_bm25(documents)
-
-        logging.info("✅ Documents successfully added to the main collection.")
-
-    @override
-    def add_class_documents(self, documents: List[Document]) -> None:
-        if not documents:
-            return
-
-        logging.info(
-            f"⏳ Adding {len(documents)} class documents to ChromaDB collection '{self.collection_classes.name}'..."
-        )
-
-        self._add_docs_to_collection(self.collection_classes, documents)
-
-        logging.info("✅ Class documents successfully added to the class collection.")
-
     def _add_docs_to_collection(
         self, collection: Any, documents: List[Document]
-    ) -> None:
+    ) -> List[str]:
+        """
+        Add documents to a ChromaDB collection.
+        
+        Returns:
+            List of document IDs that were added.
+        """
         ids = [str(uuid.uuid4()) for _ in documents]
         texts = [doc.page_content for doc in documents]
         metadatas = [
@@ -124,6 +103,95 @@ class ChromaVS(VectorStore):
         ]
 
         collection.add(ids=ids, documents=texts, metadatas=metadatas)
+        return ids
+
+    @override
+    def add_documents(self, documents: List[Document]) -> List[str]:
+        if not documents:
+            return []
+
+        logging.info(
+            f"⏳ Adding {len(documents)} document chunks to ChromaDB collection '{self.collection.name}'..."
+        )
+
+        ids = self._add_docs_to_collection(self.collection, documents)
+        self._update_bm25(documents)
+
+        logging.info("✅ Documents successfully added to the main collection.")
+        return ids
+
+    @override
+    def add_class_documents(self, documents: List[Document]) -> List[str]:
+        if not documents:
+            return []
+
+        logging.info(
+            f"⏳ Adding {len(documents)} class documents to ChromaDB collection '{self.collection_classes.name}'..."
+        )
+
+        ids = self._add_docs_to_collection(self.collection_classes, documents)
+
+        logging.info("✅ Class documents successfully added to the class collection.")
+        return ids
+
+    def _get_ids_by_source(self, collection: Any, source: str) -> List[str]:
+        """Get all document IDs from a collection where metadata.source == source."""
+        try:
+            result = collection.get(where={"source": source})
+            return result.get("ids", [])
+        except Exception as e:
+            logging.warning(f"⚠️ Failed to get IDs for source {source}: {e}")
+            return []
+
+    def _get_documents_by_source(self, collection: Any, source: str) -> List[Document]:
+        """Get all documents from a collection where metadata.source == source."""
+        try:
+            result = collection.get(where={"source": source})
+            documents = []
+            ids = result.get("ids", [])
+            texts = result.get("documents") or []
+            metadatas = result.get("metadatas") or [{} for _ in texts]
+            
+            for doc_id, text, meta in zip(ids, texts, metadatas):
+                safe_meta = meta if isinstance(meta, dict) else {}
+                documents.append(Document(page_content=text, metadata=safe_meta))
+            
+            return documents
+        except Exception as e:
+            logging.warning(f"⚠️ Failed to get documents for source {source}: {e}")
+            return []
+
+    def _delete_by_source(self, collection: Any, source: str) -> int:
+        """Delete all documents from a collection where metadata.source == source."""
+        try:
+            ids_to_delete = self._get_ids_by_source(collection, source)
+            if ids_to_delete:
+                collection.delete(ids=ids_to_delete)
+                logging.info(f"🗑️ Deleted {len(ids_to_delete)} documents for source: {source}")
+                return len(ids_to_delete)
+            return 0
+        except Exception as e:
+            logging.warning(f"⚠️ Failed to delete documents for source {source}: {e}")
+            return 0
+
+    @override
+    def delete_documents_by_source(self, source: str) -> int:
+        """Delete all documents from the main collection where metadata.source == source."""
+        docs_to_remove = self._get_documents_by_source(self.collection, source)
+        if docs_to_remove:
+            self._remove_from_bm25(docs_to_remove)
+        
+        return self._delete_by_source(self.collection, source)
+
+    @override
+    def delete_class_documents_by_source(self, source: str) -> int:
+        """Delete all class documents where metadata.source == source."""
+        return self._delete_by_source(self.collection_classes, source)
+
+    @override
+    def get_documents_by_source(self, source: str) -> List[Document]:
+        """Get all documents from the main collection where metadata.source == source."""
+        return self._get_documents_by_source(self.collection, source)
 
     @override
     def _semantic_search(
