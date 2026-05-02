@@ -55,7 +55,6 @@ class QdrantVS(VectorStore):
                 "Invalid configuration: provide host OR persist_directory."
             )
 
-        # Probe vector dimension using a dummy embedding
         sample = embeddings_model.embed_query("probe")
         self._vector_size = len(sample)
 
@@ -97,23 +96,131 @@ class QdrantVS(VectorStore):
 
     def _add_to_collection(
         self, collection_name: str, documents: List[Document]
-    ) -> None:
+    ) -> List[str]:
+        """
+        Add documents to a Qdrant collection.
+        
+        Returns:
+            List of document IDs that were added.
+        """
         from qdrant_client.models import PointStruct
 
+        ids = [str(uuid.uuid4()) for _ in documents]
         texts = [doc.page_content for doc in documents]
         vectors = self.embeddings_model.embed_documents(texts)
+        
         points = [
             PointStruct(
-                id=str(uuid.uuid4()),
+                id=doc_id,
                 vector=vector,
                 payload={
                     "page_content": text,
                     **(doc.metadata if isinstance(doc.metadata, dict) else {}),
                 },
             )
-            for text, vector, doc in zip(texts, vectors, documents)
+            for doc_id, text, vector, doc in zip(ids, texts, vectors, documents)
         ]
         self.client.upsert(collection_name=collection_name, points=points)
+        return ids
+
+    def _get_documents_by_source(self, collection_name: str, source: str) -> List[Document]:
+        """Get all documents from a collection where metadata.source == source."""
+        from qdrant_client.models import Filter, FieldCondition, MatchValue
+
+        try:
+            filter_condition = Filter(
+                must=[
+                    FieldCondition(key="source", match=MatchValue(value=source))
+                ]
+            )
+            
+            records, _ = self.client.scroll(
+                collection_name=collection_name,
+                scroll_filter=filter_condition,
+                limit=10_000,
+                with_payload=True,
+                with_vectors=False,
+            )
+            
+            documents = []
+            for record in records:
+                payload = record.payload or {}
+                page_content = payload.pop("page_content", "")
+                documents.append(Document(page_content=page_content, metadata=payload))
+            
+            return documents
+        except Exception as e:
+            logging.warning(f"⚠️ Failed to get documents for source {source}: {e}")
+            return []
+
+    def _delete_by_source(self, collection_name: str, source: str) -> int:
+        """Delete all documents from a collection where metadata.source == source."""
+        from qdrant_client.models import Filter, FieldCondition, MatchValue
+
+        try:
+            filter_condition = Filter(
+                must=[
+                    FieldCondition(key="source", match=MatchValue(value=source))
+                ]
+            )
+            
+            result = self.client.delete(
+                collection_name=collection_name,
+                points_selector=filter_condition,
+            )
+            
+            deleted_count = getattr(result, 'status', None)
+            if deleted_count is None:
+                docs = self._get_documents_by_source(collection_name, source)
+                deleted_count = len(docs)
+            
+            logging.info(f"🗑️ Deleted documents for source: {source}")
+            return deleted_count if isinstance(deleted_count, int) else 0
+        except Exception as e:
+            logging.warning(f"⚠️ Failed to delete documents for source {source}: {e}")
+            return 0
+
+    @override
+    def add_documents(self, documents: List[Document]) -> List[str]:
+        if not documents:
+            return []
+        logging.info(
+            f"⏳ Adding {len(documents)} document chunks to Qdrant collection '{self.collection_name}'..."
+        )
+        ids = self._add_to_collection(self.collection_name, documents)
+        self._update_bm25(documents)
+        logging.info("✅ Documents successfully added.")
+        return ids
+
+    @override
+    def add_class_documents(self, documents: List[Document]) -> List[str]:
+        if not documents:
+            return []
+        logging.info(
+            f"⏳ Adding {len(documents)} class documents to Qdrant collection '{self._classes_collection_name}'..."
+        )
+        ids = self._add_to_collection(self._classes_collection_name, documents)
+        logging.info("✅ Class documents successfully added.")
+        return ids
+
+    @override
+    def delete_documents_by_source(self, source: str) -> int:
+        """Delete all documents from the main collection where metadata.source == source."""
+        docs_to_remove = self._get_documents_by_source(self.collection_name, source)
+        if docs_to_remove:
+            self._remove_from_bm25(docs_to_remove)
+        
+        return self._delete_by_source(self.collection_name, source)
+
+    @override
+    def delete_class_documents_by_source(self, source: str) -> int:
+        """Delete all class documents where metadata.source == source."""
+        return self._delete_by_source(self._classes_collection_name, source)
+
+    @override
+    def get_documents_by_source(self, source: str) -> List[Document]:
+        """Get all documents from the main collection where metadata.source == source."""
+        return self._get_documents_by_source(self.collection_name, source)
 
     @override
     def _semantic_search(
@@ -150,27 +257,6 @@ class QdrantVS(VectorStore):
             page_content = payload.pop("page_content", "")
             docs.append(Document(page_content=page_content, metadata=payload))
         return docs
-
-    @override
-    def add_documents(self, documents: List[Document]) -> None:
-        if not documents:
-            return
-        logging.info(
-            f"⏳ Adding {len(documents)} document chunks to Qdrant collection '{self.collection_name}'..."
-        )
-        self._add_to_collection(self.collection_name, documents)
-        self._update_bm25(documents)
-        logging.info("✅ Documents successfully added.")
-
-    @override
-    def add_class_documents(self, documents: List[Document]) -> None:
-        if not documents:
-            return
-        logging.info(
-            f"⏳ Adding {len(documents)} class documents to Qdrant collection '{self._classes_collection_name}'..."
-        )
-        self._add_to_collection(self._classes_collection_name, documents)
-        logging.info("✅ Class documents successfully added.")
 
     @override
     def similarity_search_class(
