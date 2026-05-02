@@ -14,6 +14,7 @@ from ..cross_encoder.cross_encoder_model import CrossEncoderModel
 from ..embeddings.embeddings_model import EmbeddingsModel
 from ..llm.llm import LLM
 from ..vectorstore.vector_store import VectorStore
+from .context_optimizer import optimize_context
 
 logger = logging.getLogger(__name__)
 
@@ -137,7 +138,15 @@ class RAG:
         return {"context": retrieved_docs, "question": state["question"]}
 
     def _build_prompt(self, state: Dict) -> str:
-        docs_content = "\n\n".join(doc.page_content for doc in state["context"])
+        original_context = state.get("context", [])
+        optimized_context = optimize_context(original_context)
+        
+        if len(optimized_context) != len(original_context):
+            logger.debug(
+                f"Context optimized: {len(original_context)} -> {len(optimized_context)} chunks"
+            )
+        
+        docs_content = "\n\n".join(doc.page_content for doc in optimized_context)
         return f"""
             Here is the retrieved context (excerpts from the document):
             {docs_content}
