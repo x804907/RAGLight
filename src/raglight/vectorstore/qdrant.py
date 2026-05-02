@@ -279,3 +279,37 @@ class QdrantVS(VectorStore):
         except Exception as e:
             logging.error(f"Error listing Qdrant collections: {e}")
             return []
+
+    @override
+    def _clear_collection(self) -> None:
+        """
+        Clear all documents from the main collection.
+
+        For Qdrant, we delete and recreate the collection to ensure
+        all old data is removed.
+        """
+        try:
+            self.client.delete_collection(collection_name=self.collection_name)
+            logging.info(f"Deleted main collection: {self.collection_name}")
+        except Exception as e:
+            logging.warning(f"Collection {self.collection_name} may not exist: {e}")
+
+        self._ensure_collection(self.collection_name)
+        logging.info(f"Recreated main collection: {self.collection_name}")
+
+    @override
+    def _clear_class_collection(self) -> None:
+        """
+        Clear all documents from the class collection.
+
+        For Qdrant, we delete and recreate the collection to ensure
+        all old data is removed.
+        """
+        try:
+            self.client.delete_collection(collection_name=self._classes_collection_name)
+            logging.info(f"Deleted class collection: {self._classes_collection_name}")
+        except Exception as e:
+            logging.warning(f"Collection {self._classes_collection_name} may not exist: {e}")
+
+        self._ensure_collection(self._classes_collection_name)
+        logging.info(f"Recreated class collection: {self._classes_collection_name}")

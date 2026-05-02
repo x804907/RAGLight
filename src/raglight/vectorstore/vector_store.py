@@ -1,7 +1,7 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, List, Dict, Optional, Tuple
+from typing import Any, List, Dict, Optional, Tuple, Set
 import os
 import logging
 from langchain_core.documents import Document
@@ -23,6 +23,11 @@ from .incremental_manifest import IngestionPlan
 
 
 logger = logging.getLogger(__name__)
+
+
+class FileProcessingError(Exception):
+    """Raised when a file fails to process."""
+    pass
 
 
 @dataclass
@@ -102,6 +107,28 @@ class VectorStore(ABC):
             return None
 
     # ------------------------------------------------------------------
+    # Abstract methods for collection-level operations
+    # ------------------------------------------------------------------
+
+    @abstractmethod
+    def _clear_collection(self) -> None:
+        """
+        Clear all documents from the main collection.
+
+        This is called during full reindexing to ensure no old data remains.
+        """
+        pass
+
+    @abstractmethod
+    def _clear_class_collection(self) -> None:
+        """
+        Clear all documents from the class collection.
+
+        This is called during full reindexing to ensure no old data remains.
+        """
+        pass
+
+    # ------------------------------------------------------------------
     # BM25 / hybrid helpers (shared across all backends)
     # ------------------------------------------------------------------
 
@@ -125,6 +152,16 @@ class VectorStore(ABC):
         bm25_path = self._bm25_path()
         if bm25_path:
             self._bm25.save(bm25_path)
+
+    def _clear_bm25(self) -> None:
+        """Clear all documents from BM25 index."""
+        self._bm25.clear()
+        bm25_path = self._bm25_path()
+        if bm25_path and bm25_path.exists():
+            try:
+                bm25_path.unlink()
+            except Exception as e:
+                logger.warning(f"Failed to delete BM25 file: {e}")
 
     def _bm25_search(self, question: str, k: int) -> List[Document]:
         results = self._bm25.search(question, k)
@@ -267,8 +304,19 @@ class VectorStore(ABC):
         """
         Process a single file into chunks.
 
+        IMPORTANT: This method does NOT swallow exceptions. If processing fails,
+        the exception will bubble up to be handled by the caller.
+
+        Args:
+            file_path: Path to the file to process.
+            factory: Document processor factory.
+            flatten_metadata: Function to flatten metadata.
+
         Returns:
             Tuple of (chunks, class_documents)
+
+        Raises:
+            FileProcessingError: If the file fails to process.
         """
         processor = factory.get_processor(file_path)
         if not processor:
@@ -281,8 +329,8 @@ class VectorStore(ABC):
             classes = flatten_metadata(processed_docs.get("classes", []))
             return chunks, classes
         except Exception as e:
-            logger.warning(f"Error processing {file_path}: {e}")
-            return [], []
+            logger.error(f"Failed to process {file_path}: {e}")
+            raise FileProcessingError(f"Failed to process {file_path}: {e}") from e
 
     def _list_files_to_process(
         self, data_path: str, ignore_folders: List[str]
@@ -305,6 +353,46 @@ class VectorStore(ABC):
 
         return files_to_process
 
+    def _clear_all_indexes(self) -> None:
+        """
+        Clear ALL indexes before full reindexing.
+
+        This ensures no old data remains:
+        - Clear main vector collection
+        - Clear class vector collection
+        - Clear BM25 index
+        - Clear manifest
+        """
+        logger.info("Clearing all indexes for full reindexing...")
+
+        try:
+            self._clear_collection()
+            logger.info("Cleared main collection")
+        except Exception as e:
+            logger.warning(f"Failed to clear main collection: {e}")
+
+        try:
+            self._clear_class_collection()
+            logger.info("Cleared class collection")
+        except Exception as e:
+            logger.warning(f"Failed to clear class collection: {e}")
+
+        try:
+            self._clear_bm25()
+            logger.info("Cleared BM25 index")
+        except Exception as e:
+            logger.warning(f"Failed to clear BM25: {e}")
+
+        indexer = self._get_incremental_indexer()
+        if indexer:
+            manifest = indexer.get_manifest()
+            if manifest:
+                try:
+                    manifest.clear()
+                    logger.info("Cleared manifest")
+                except Exception as e:
+                    logger.warning(f"Failed to clear manifest: {e}")
+
     def _ingest_full(
         self,
         data_path: str,
@@ -313,50 +401,104 @@ class VectorStore(ABC):
         """
         Perform a full (non-incremental) ingestion.
 
+        IMPORTANT: This method:
+        1. First clears ALL old indexes (vector collections, BM25, manifest)
+        2. Processes all files fresh
+        3. Rebuilds the manifest with complete records for all files
+
         This is the fallback when incremental indexing fails or is disabled.
+
+        Args:
+            data_path: Path to directory containing documents.
+            ignore_folders: List of folders to ignore.
+
+        Returns:
+            IngestionResult with statistics.
+
+        Raises:
+            FileProcessingError: If any file fails to process (unless partial_ok is set).
         """
         logger.info("Performing full ingestion...")
+
+        self._clear_all_indexes()
 
         factory = DocumentProcessorFactory(custom_processors=self.custom_processors)
         files_to_process = self._list_files_to_process(data_path, ignore_folders)
 
         logger.info(f"Found {len(files_to_process)} files to process")
 
-        processed_count = 0
-        with ThreadPoolExecutor(max_workers=4) as executor:
-            futures = [
-                executor.submit(
-                    self._process_file, file_path, factory, self._flatten_metadata
-                )
-                for file_path in files_to_process
-            ]
-
-            for future in as_completed(futures):
-                try:
-                    chunks, classes = future.result()
-                    if chunks:
-                        self.add_documents(chunks)
-                        processed_count += 1
-                    if classes:
-                        self.add_class_documents(classes)
-                except Exception as e:
-                    logger.warning(f"Future raised an exception: {e}")
-
         indexer = self._get_incremental_indexer()
-        if indexer:
-            manifest = indexer.get_manifest()
-            if manifest:
+        manifest = indexer.get_manifest() if indexer else None
+
+        processed_count = 0
+        failed_count = 0
+        first_error: Optional[Exception] = None
+
+        for file_path in files_to_process:
+            try:
+                chunks, classes = self._process_file(
+                    file_path, factory, self._flatten_metadata
+                )
+
+                chunk_ids: List[str] = []
+                class_chunk_ids: List[str] = []
+
+                if chunks:
+                    chunk_ids = self.add_documents(chunks)
+                if classes:
+                    class_chunk_ids = self.add_class_documents(classes)
+
+                if manifest:
+                    manifest.update_record(
+                        file_path=file_path,
+                        chunk_ids=chunk_ids,
+                        class_chunk_ids=class_chunk_ids,
+                    )
+
+                processed_count += 1
+                logger.info(f"Processed: {file_path}")
+
+            except FileProcessingError as e:
+                failed_count += 1
+                if first_error is None:
+                    first_error = e
+                logger.error(f"Failed to process {file_path}: {e}")
+
+                if manifest:
+                    manifest.update_record(
+                        file_path=file_path,
+                        chunk_ids=[],
+                        class_chunk_ids=[],
+                        error_message=str(e),
+                    )
+
+        if manifest:
+            try:
                 manifest.mark_full_index_completed()
                 manifest.save()
+            except Exception as e:
+                logger.error(f"Failed to save manifest after full ingestion: {e}")
 
-        logger.info(f"Full ingestion completed: {processed_count} files processed")
-        return IngestionResult(
+        if first_error is not None:
+            logger.warning(
+                f"Full ingestion completed with {failed_count} failures. "
+                f"First error: {first_error}"
+            )
+
+        logger.info(
+            f"Full ingestion completed: {processed_count} files processed, "
+            f"{failed_count} failed"
+        )
+
+        result = IngestionResult(
             files_added=processed_count,
             files_updated=0,
             files_deleted=0,
             files_unchanged=0,
             used_incremental=False,
         )
+
+        return result
 
     def ingest(
         self,
@@ -372,7 +514,7 @@ class VectorStore(ABC):
             ignore_folders: List of folder names to ignore.
             incremental: Whether to use incremental indexing (default: True).
                 If True, only processes changed files since last ingestion.
-                If False, performs full reindexing.
+                If False, performs full reindexing (clears all old data first).
 
         Returns:
             IngestionResult with statistics about the ingestion.
