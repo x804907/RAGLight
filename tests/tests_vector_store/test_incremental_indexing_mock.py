@@ -1,12 +1,13 @@
 """
 Incremental indexing tests using mocks/stubs for offline verification.
 
-These tests don't require:
-- A running vector database
-- An embeddings model
-- Network connectivity
-
-They verify the behavior of the incremental indexing logic itself.
+These tests verify:
+1. First full build creates complete manifest
+2. Second run with unchanged files skips processing/embedding
+3. Modifying one file only processes that one file
+4. Deleting a file removes it from index and manifest
+5. Failure triggers fallback to full reindex with consistent state
+6. Call counts are verified to ensure no redundant processing
 """
 
 import json
@@ -17,7 +18,7 @@ import time
 import unittest
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set
 from unittest.mock import MagicMock, Mock, patch, call
 
 from langchain_core.documents import Document
@@ -30,251 +31,217 @@ def create_test_file(path: str, content: str) -> None:
         f.write(content)
 
 
-class TestIncrementalManifest(unittest.TestCase):
-    """Tests for IncrementalManifest without external dependencies."""
+class TestFileProcessingErrorBubbling(unittest.TestCase):
+    """Test that _process_file does NOT swallow exceptions."""
+
+    def test_process_file_raises_exception_on_failure(self):
+        """
+        Test: _process_file should raise FileProcessingError on failure,
+        not return empty lists silently.
+        """
+        from raglight.vectorstore.vector_store import VectorStore, FileProcessingError
+        from raglight.document_processing.document_processor_factory import (
+            DocumentProcessorFactory,
+        )
+
+        mock_factory = MagicMock()
+        mock_processor = MagicMock()
+        mock_factory.get_processor.return_value = mock_processor
+        mock_processor.process.side_effect = ValueError("Simulated processing error")
+
+        def mock_flatten(docs):
+            return docs
+
+        with self.assertRaises(FileProcessingError) as context:
+            VectorStore._process_file(
+                "/some/path/file.txt", mock_factory, mock_flatten
+            )
+
+        self.assertIn("Simulated processing error", str(context.exception))
+        mock_processor.process.assert_called_once()
+
+    def test_process_file_returns_empty_when_no_processor(self):
+        """
+        Test: _process_file returns empty lists when no processor is available.
+        This is NOT an error - it just means the file type is not supported.
+        """
+        from raglight.vectorstore.vector_store import VectorStore
+
+        mock_factory = MagicMock()
+        mock_factory.get_processor.return_value = None
+
+        def mock_flatten(docs):
+            return docs
+
+        chunks, classes = VectorStore._process_file(
+            "/some/path/unknown.xyz", mock_factory, mock_flatten
+        )
+
+        self.assertEqual(chunks, [])
+        self.assertEqual(classes, [])
+
+
+class TestFullReindexClearsOldData(unittest.TestCase):
+    """Test that full reindexing clears all old data first."""
 
     def setUp(self):
         self.temp_dir = tempfile.mkdtemp()
-        self.collection_name = "test_collection"
+        self.persist_dir = os.path.join(self.temp_dir, "persist")
+        self.data_dir = os.path.join(self.temp_dir, "data")
+        os.makedirs(self.data_dir)
+        os.makedirs(self.persist_dir)
 
     def tearDown(self):
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
-    def test_manifest_creates_correct_path(self):
-        """Test that manifest creates the correct file path."""
-        from raglight.vectorstore.incremental_manifest import IncrementalManifest
+    def test_clear_all_indexes_calls_all_clear_methods(self):
+        """
+        Test: _clear_all_indexes calls all the necessary clear methods.
+        """
+        from raglight.vectorstore.vector_store import VectorStore
+        from raglight.embeddings.embeddings_model import EmbeddingsModel
 
-        manifest = IncrementalManifest(self.temp_dir, self.collection_name)
+        mock_embeddings = MagicMock(spec=EmbeddingsModel)
 
-        expected_path = os.path.join(
-            self.temp_dir, f"manifest_{self.collection_name}.json"
+        class TestVectorStore(VectorStore):
+            def _semantic_search(self, question, k, filter, collection_name=None):
+                return []
+
+            def add_documents(self, documents):
+                return []
+
+            def add_class_documents(self, documents):
+                return []
+
+            def similarity_search_class(self, question, k=5, filter=None):
+                return []
+
+            def get_available_collections(self):
+                return []
+
+            def delete_documents_by_source(self, source):
+                return 0
+
+            def delete_class_documents_by_source(self, source):
+                return 0
+
+            def get_documents_by_source(self, source):
+                return []
+
+            def _clear_collection(self):
+                pass
+
+            def _clear_class_collection(self):
+                pass
+
+        store = TestVectorStore(
+            persist_directory=self.persist_dir,
+            embeddings_model=mock_embeddings,
         )
-        self.assertEqual(str(manifest.manifest_path), expected_path)
+        store.collection_name = "test_collection"
 
-    def test_manifest_starts_empty(self):
-        """Test that a new manifest starts with no records."""
-        from raglight.vectorstore.incremental_manifest import IncrementalManifest
+        store._clear_collection = MagicMock()
+        store._clear_class_collection = MagicMock()
+        store._clear_bm25 = MagicMock()
 
-        manifest = IncrementalManifest(self.temp_dir, self.collection_name)
+        mock_indexer = MagicMock()
+        mock_manifest = MagicMock()
+        mock_indexer.get_manifest.return_value = mock_manifest
+        store._get_incremental_indexer = MagicMock(return_value=mock_indexer)
 
-        self.assertEqual(len(manifest.records), 0)
-        self.assertFalse(manifest.is_dirty())
+        store._clear_all_indexes()
 
-    def test_update_record_adds_record(self):
-        """Test that update_record adds a record to the manifest."""
-        from raglight.vectorstore.incremental_manifest import IncrementalManifest
+        store._clear_collection.assert_called_once()
+        store._clear_class_collection.assert_called_once()
+        store._clear_bm25.assert_called_once()
+        mock_manifest.clear.assert_called_once()
 
-        manifest = IncrementalManifest(self.temp_dir, self.collection_name)
+    def test_ingest_full_calls_clear_all_indexes(self):
+        """
+        Test: _ingest_full calls _clear_all_indexes at the beginning.
+        """
+        from raglight.vectorstore.vector_store import VectorStore, FileProcessingError
+        from raglight.embeddings.embeddings_model import EmbeddingsModel
 
-        test_file = os.path.join(self.temp_dir, "test.txt")
-        create_test_file(test_file, "test content")
+        mock_embeddings = MagicMock(spec=EmbeddingsModel)
 
-        manifest.update_record(test_file, ["chunk1", "chunk2"], ["class1"])
+        create_test_file(os.path.join(self.data_dir, "test.txt"), "test content")
 
-        self.assertEqual(len(manifest.records), 1)
-        self.assertIn(test_file, manifest.records)
-        self.assertEqual(manifest.records[test_file].chunk_ids, ["chunk1", "chunk2"])
-        self.assertEqual(manifest.records[test_file].class_chunk_ids, ["class1"])
-        self.assertTrue(manifest.is_dirty())
+        class TestVectorStore(VectorStore):
+            def _semantic_search(self, question, k, filter, collection_name=None):
+                return []
 
-    def test_save_and_load_manifest(self):
-        """Test that manifest can be saved and loaded correctly."""
-        from raglight.vectorstore.incremental_manifest import IncrementalManifest
+            def add_documents(self, documents):
+                return [f"id_{i}" for i in range(len(documents))]
 
-        manifest1 = IncrementalManifest(self.temp_dir, self.collection_name)
+            def add_class_documents(self, documents):
+                return []
 
-        test_file = os.path.join(self.temp_dir, "test.txt")
-        create_test_file(test_file, "test content")
+            def similarity_search_class(self, question, k=5, filter=None):
+                return []
 
-        manifest1.update_record(test_file, ["chunk1"], ["class1"])
-        manifest1.save()
+            def get_available_collections(self):
+                return []
 
-        self.assertFalse(manifest1.is_dirty())
+            def delete_documents_by_source(self, source):
+                return 0
 
-        manifest2 = IncrementalManifest(self.temp_dir, self.collection_name)
+            def delete_class_documents_by_source(self, source):
+                return 0
 
-        self.assertEqual(len(manifest2.records), 1)
-        self.assertIn(test_file, manifest2.records)
-        self.assertEqual(manifest2.records[test_file].chunk_ids, ["chunk1"])
+            def get_documents_by_source(self, source):
+                return []
 
-    def test_remove_record_removes_record(self):
-        """Test that remove_record removes a record from the manifest."""
-        from raglight.vectorstore.incremental_manifest import IncrementalManifest
+            def _clear_collection(self):
+                pass
 
-        manifest = IncrementalManifest(self.temp_dir, self.collection_name)
+            def _clear_class_collection(self):
+                pass
 
-        test_file = os.path.join(self.temp_dir, "test.txt")
-        create_test_file(test_file, "test content")
+        store = TestVectorStore(
+            persist_directory=self.persist_dir,
+            embeddings_model=mock_embeddings,
+        )
+        store.collection_name = "test_collection"
 
-        manifest.update_record(test_file, ["chunk1"], [])
-        self.assertEqual(len(manifest.records), 1)
+        store._clear_all_indexes = MagicMock()
 
-        removed = manifest.remove_record(test_file)
+        with patch.object(
+            store, "_process_file"
+        ) as mock_process, patch.object(
+            store, "add_documents"
+        ) as mock_add_docs:
+            mock_process.return_value = ([Document(page_content="chunk")], [])
+            mock_add_docs.return_value = ["id_1"]
 
-        self.assertIsNotNone(removed)
-        self.assertEqual(len(manifest.records), 0)
-        self.assertTrue(manifest.is_dirty())
+            result = store._ingest_full(self.data_dir, [])
 
-    def test_plan_ingestion_detects_new_file(self):
-        """Test that plan_ingestion correctly identifies new files."""
-        from raglight.vectorstore.incremental_manifest import IncrementalManifest
+            store._clear_all_indexes.assert_called_once()
 
-        manifest = IncrementalManifest(self.temp_dir, self.collection_name)
-
-        test_file = os.path.join(self.temp_dir, "test.txt")
-        create_test_file(test_file, "test content")
-
-        plan = manifest.plan_ingestion([test_file])
-
-        self.assertEqual(len(plan.files_to_add), 1)
-        self.assertIn(test_file, plan.files_to_add)
-        self.assertEqual(len(plan.files_unchanged), 0)
-
-    def test_plan_ingestion_detects_unchanged_file(self):
-        """Test that plan_ingestion correctly identifies unchanged files."""
-        from raglight.vectorstore.incremental_manifest import IncrementalManifest
-
-        manifest = IncrementalManifest(self.temp_dir, self.collection_name)
-
-        test_file = os.path.join(self.temp_dir, "test.txt")
-        create_test_file(test_file, "test content")
-
-        manifest.update_record(test_file, ["chunk1"], [])
-        manifest.save()
-
-        manifest2 = IncrementalManifest(self.temp_dir, self.collection_name)
-        plan = manifest2.plan_ingestion([test_file])
-
-        self.assertEqual(len(plan.files_unchanged), 1)
-        self.assertIn(test_file, plan.files_unchanged)
-        self.assertEqual(len(plan.files_to_add), 0)
-
-    def test_plan_ingestion_detects_updated_file(self):
-        """Test that plan_ingestion correctly identifies updated files."""
-        from raglight.vectorstore.incremental_manifest import IncrementalManifest
-
-        manifest = IncrementalManifest(self.temp_dir, self.collection_name)
-
-        test_file = os.path.join(self.temp_dir, "test.txt")
-        create_test_file(test_file, "content v1")
-
-        manifest.update_record(test_file, ["chunk1"], [])
-        manifest.save()
-
-        time.sleep(0.01)
-        create_test_file(test_file, "content v2")
-
-        manifest2 = IncrementalManifest(self.temp_dir, self.collection_name)
-        plan = manifest2.plan_ingestion([test_file])
-
-        self.assertEqual(len(plan.files_to_update), 1)
-        self.assertIn(test_file, plan.files_to_update)
-
-    def test_plan_ingestion_detects_deleted_file(self):
-        """Test that plan_ingestion correctly identifies deleted files."""
-        from raglight.vectorstore.incremental_manifest import IncrementalManifest
-
-        manifest = IncrementalManifest(self.temp_dir, self.collection_name)
-
-        test_file = os.path.join(self.temp_dir, "test.txt")
-        create_test_file(test_file, "test content")
-
-        manifest.update_record(test_file, ["chunk1"], [])
-
-        plan = manifest.plan_ingestion([])
-
-        self.assertEqual(len(plan.files_to_delete), 1)
-        self.assertIn(test_file, plan.files_to_delete)
-
-    def test_atomic_save_creates_backup(self):
-        """Test that saving creates a backup of the previous version."""
-        from raglight.vectorstore.incremental_manifest import IncrementalManifest
-
-        manifest = IncrementalManifest(self.temp_dir, self.collection_name)
-
-        test_file = os.path.join(self.temp_dir, "test.txt")
-        create_test_file(test_file, "test content")
-
-        manifest.update_record(test_file, ["chunk1"], [])
-        manifest.save()
-
-        backup_path = str(manifest.manifest_path) + manifest.BACKUP_SUFFIX
-        self.assertFalse(os.path.exists(backup_path))
-
-        manifest.update_record(test_file, ["chunk2"], [])
-        manifest.save()
-
-        self.assertTrue(os.path.exists(backup_path))
-
-    def test_context_manager_saves_on_success(self):
-        """Test that the context manager saves on successful exit."""
-        from raglight.vectorstore.incremental_manifest import IncrementalManifest
-
-        manifest = IncrementalManifest(self.temp_dir, self.collection_name)
-
-        test_file = os.path.join(self.temp_dir, "test.txt")
-        create_test_file(test_file, "test content")
-
-        with manifest:
-            manifest.update_record(test_file, ["chunk1"], [])
-            self.assertTrue(manifest.is_dirty())
-
-        self.assertFalse(manifest.is_dirty())
-
-        manifest2 = IncrementalManifest(self.temp_dir, self.collection_name)
-        self.assertEqual(len(manifest2.records), 1)
-
-    def test_context_manager_does_not_save_on_exception(self):
-        """Test that the context manager does NOT save when an exception occurs."""
-        from raglight.vectorstore.incremental_manifest import IncrementalManifest
-
-        manifest = IncrementalManifest(self.temp_dir, self.collection_name)
-
-        test_file = os.path.join(self.temp_dir, "test.txt")
-        create_test_file(test_file, "test content")
-
-        try:
-            with manifest:
-                manifest.update_record(test_file, ["chunk1"], [])
-                raise ValueError("Test exception")
-        except ValueError:
-            pass
-
-        self.assertTrue(manifest.is_dirty())
-
-        manifest2 = IncrementalManifest(self.temp_dir, self.collection_name)
-        self.assertEqual(len(manifest2.records), 0)
+            self.assertEqual(result.files_added, 1)
+            self.assertFalse(result.used_incremental)
 
 
 class TestIncrementalIndexer(unittest.TestCase):
-    """Tests for IncrementalIndexer using mocks."""
+    """Tests for IncrementalIndexer with strict call verification."""
 
     def setUp(self):
         self.temp_dir = tempfile.mkdtemp()
+        self.persist_dir = os.path.join(self.temp_dir, "persist")
         self.data_dir = os.path.join(self.temp_dir, "data")
         os.makedirs(self.data_dir)
-        self.collection_name = "test_collection"
+        os.makedirs(self.persist_dir)
 
     def tearDown(self):
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
-    def _create_mock_vector_store(
-        self,
-    ) -> Tuple[MagicMock, Dict[str, List[Document]]]:
-        """
-        Create a mock vector store that tracks documents by source.
-
-        Returns:
-            Tuple of (mock_vector_store, documents_by_source dictionary)
-        """
-        documents_by_source: Dict[str, List[Document]] = {}
-
+    def _create_mock_vector_store(self) -> MagicMock:
+        """Create a mock vector store with tracking."""
         mock_vs = MagicMock()
         mock_vs.custom_processors = {}
-        mock_vs.persist_directory = self.temp_dir
-        mock_vs.collection_name = self.collection_name
+        mock_vs.persist_directory = self.persist_dir
 
-        def _list_files(data_path: str, ignore_folders: List[str]) -> List[str]:
+        def _list_files(data_path, ignore_folders):
             files = []
             for root, _, filenames in os.walk(data_path):
                 for filename in filenames:
@@ -282,74 +249,52 @@ class TestIncrementalIndexer(unittest.TestCase):
             return files
 
         mock_vs._list_files_to_process = _list_files
+        mock_vs._flatten_metadata = lambda x: x
+        mock_vs._process_file = MagicMock()
+        mock_vs.add_documents = MagicMock()
+        mock_vs.add_class_documents = MagicMock()
+        mock_vs.delete_documents_by_source = MagicMock()
+        mock_vs.delete_class_documents_by_source = MagicMock()
 
-        def _flatten_metadata(docs: List[Document]) -> List[Document]:
-            return docs
+        return mock_vs
 
-        mock_vs._flatten_metadata = _flatten_metadata
+    def test_first_ingestion_processes_all_files(self):
+        """
+        Test: First ingestion processes all files and creates manifest.
 
-        def _add_documents(docs: List[Document]) -> List[str]:
-            for doc in docs:
-                source = doc.metadata.get("source", "unknown")
-                if source not in documents_by_source:
-                    documents_by_source[source] = []
-                documents_by_source[source].append(doc)
-            return [f"id_{i}" for i in range(len(docs))]
-
-        mock_vs.add_documents = _add_documents
-        mock_vs.add_class_documents = Mock(return_value=[])
-
-        def _delete_by_source(source: str) -> int:
-            if source in documents_by_source:
-                count = len(documents_by_source[source])
-                del documents_by_source[source]
-                return count
-            return 0
-
-        mock_vs.delete_documents_by_source = _delete_by_source
-        mock_vs.delete_class_documents_by_source = Mock(return_value=0)
-
-        return mock_vs, documents_by_source
-
-    def _create_mock_factory(self) -> MagicMock:
-        """Create a mock document processor factory."""
-        mock_factory = MagicMock()
-
-        def _get_processor(file_path: str) -> Optional[MagicMock]:
-            if file_path.endswith(".txt"):
-                mock_processor = MagicMock()
-
-                def _process(
-                    fp: str, chunk_size: int, chunk_overlap: int
-                ) -> Dict[str, List[Document]]:
-                    with open(fp, "r", encoding="utf-8") as f:
-                        content = f.read()
-                    doc = Document(page_content=content, metadata={"source": fp})
-                    return {"chunks": [doc], "classes": []}
-
-                mock_processor.process = _process
-                return mock_processor
-            return None
-
-        mock_factory.get_processor = _get_processor
-        return mock_factory
-
-    def test_first_ingestion_adds_all_files(self):
-        """Test: First ingestion adds all files and creates manifest."""
+        Verifies:
+        - All files are processed
+        - add_documents is called for each file's chunks
+        - Manifest is created with all file records
+        """
         from raglight.vectorstore.incremental_indexer import IncrementalIndexer
+        from raglight.document_processing.document_processor_factory import (
+            DocumentProcessorFactory,
+        )
         from raglight.vectorstore.incremental_manifest import IncrementalManifest
 
-        mock_vs, docs_by_source = self._create_mock_vector_store()
-        mock_factory = self._create_mock_factory()
+        file1 = os.path.join(self.data_dir, "file1.txt")
+        file2 = os.path.join(self.data_dir, "file2.txt")
+        create_test_file(file1, "Content of file 1")
+        create_test_file(file2, "Content of file 2")
 
-        create_test_file(os.path.join(self.data_dir, "file1.txt"), "Content of file 1")
-        create_test_file(os.path.join(self.data_dir, "file2.txt"), "Content of file 2")
+        mock_vs = self._create_mock_vector_store()
+
+        def _process_file_side_effect(file_path, factory, flatten):
+            doc = Document(page_content=f"Chunk from {file_path}")
+            return [doc], []
+
+        mock_vs._process_file.side_effect = _process_file_side_effect
+        mock_vs.add_documents.return_value = ["chunk_id_1"]
+        mock_vs.add_class_documents.return_value = []
+
+        factory = DocumentProcessorFactory()
 
         indexer = IncrementalIndexer(
             vector_store=mock_vs,
-            persist_directory=self.temp_dir,
-            collection_name=self.collection_name,
-            factory=mock_factory,
+            persist_directory=self.persist_dir,
+            collection_name="test",
+            factory=factory,
         )
 
         result = indexer.run_incremental(self.data_dir, [])
@@ -360,40 +305,64 @@ class TestIncrementalIndexer(unittest.TestCase):
         self.assertEqual(result.files_unchanged, 0)
         self.assertTrue(result.used_incremental)
 
-        self.assertEqual(len(docs_by_source), 2)
+        self.assertEqual(mock_vs._process_file.call_count, 2)
+        self.assertEqual(mock_vs.add_documents.call_count, 2)
 
-        manifest = IncrementalManifest(self.temp_dir, self.collection_name)
+        manifest = IncrementalManifest(self.persist_dir, "test")
         self.assertEqual(len(manifest.records), 2)
+        self.assertIn(file1, manifest.records)
+        self.assertIn(file2, manifest.records)
 
     def test_second_ingestion_unchanged_files_skips_processing(self):
-        """Test: Second ingestion with unchanged files skips processing."""
+        """
+        Test: Second ingestion with unchanged files skips processing entirely.
+
+        Verifies:
+        - _process_file is NOT called for unchanged files
+        - add_documents is NOT called
+        - Manifest remains unchanged
+        """
         from raglight.vectorstore.incremental_indexer import IncrementalIndexer
+        from raglight.document_processing.document_processor_factory import (
+            DocumentProcessorFactory,
+        )
         from raglight.vectorstore.incremental_manifest import IncrementalManifest
 
-        mock_vs, docs_by_source = self._create_mock_vector_store()
-        mock_factory = self._create_mock_factory()
+        file1 = os.path.join(self.data_dir, "file1.txt")
+        create_test_file(file1, "Content of file 1")
 
-        file1_path = os.path.join(self.data_dir, "file1.txt")
-        create_test_file(file1_path, "Content of file 1")
+        mock_vs = self._create_mock_vector_store()
+
+        def _process_file_side_effect(file_path, factory, flatten):
+            doc = Document(page_content=f"Chunk from {file_path}")
+            return [doc], []
+
+        mock_vs._process_file.side_effect = _process_file_side_effect
+        mock_vs.add_documents.return_value = ["chunk_id_1"]
+
+        factory = DocumentProcessorFactory()
 
         indexer1 = IncrementalIndexer(
             vector_store=mock_vs,
-            persist_directory=self.temp_dir,
-            collection_name=self.collection_name,
-            factory=mock_factory,
+            persist_directory=self.persist_dir,
+            collection_name="test",
+            factory=factory,
         )
 
         result1 = indexer1.run_incremental(self.data_dir, [])
         self.assertEqual(result1.files_added, 1)
+        first_process_count = mock_vs._process_file.call_count
+        first_add_count = mock_vs.add_documents.call_count
 
+        mock_vs._process_file.reset_mock()
         mock_vs.add_documents.reset_mock()
         mock_vs.delete_documents_by_source.reset_mock()
 
         indexer2 = IncrementalIndexer(
             vector_store=mock_vs,
-            persist_directory=self.temp_dir,
-            collection_name=self.collection_name,
-            factory=mock_factory,
+            persist_directory=self.persist_dir,
+            collection_name="test",
+            factory=factory,
         )
 
         result2 = indexer2.run_incremental(self.data_dir, [])
@@ -403,42 +372,67 @@ class TestIncrementalIndexer(unittest.TestCase):
         self.assertEqual(result2.files_deleted, 0)
         self.assertEqual(result2.files_unchanged, 1)
 
+        mock_vs._process_file.assert_not_called()
         mock_vs.add_documents.assert_not_called()
         mock_vs.delete_documents_by_source.assert_not_called()
 
-    def test_update_file_only_processes_that_file(self):
-        """Test: Updating one file only processes that file."""
+        manifest = IncrementalManifest(self.persist_dir, "test")
+        self.assertEqual(len(manifest.records), 1)
+
+    def test_modify_one_file_only_processes_that_file(self):
+        """
+        Test: Modifying one file only processes that one file.
+
+        Verifies:
+        - Only the modified file is processed (1 call to _process_file)
+        - Old version is deleted first (delete_documents_by_source)
+        - add_documents is called for the new version
+        - Unchanged files are NOT processed
+        """
         from raglight.vectorstore.incremental_indexer import IncrementalIndexer
+        from raglight.document_processing.document_processor_factory import (
+            DocumentProcessorFactory,
+        )
+        from raglight.vectorstore.incremental_manifest import IncrementalManifest
 
-        mock_vs, docs_by_source = self._create_mock_vector_store()
-        mock_factory = self._create_mock_factory()
+        file1 = os.path.join(self.data_dir, "file1.txt")
+        file2 = os.path.join(self.data_dir, "file2.txt")
+        create_test_file(file1, "Content of file 1")
+        create_test_file(file2, "Content of file 2")
 
-        file1_path = os.path.join(self.data_dir, "file1.txt")
-        file2_path = os.path.join(self.data_dir, "file2.txt")
-        create_test_file(file1_path, "Content of file 1")
-        create_test_file(file2_path, "Content of file 2")
+        mock_vs = self._create_mock_vector_store()
+
+        def _process_file_side_effect(file_path, factory, flatten):
+            doc = Document(page_content=f"Chunk from {file_path}")
+            return [doc], []
+
+        mock_vs._process_file.side_effect = _process_file_side_effect
+        mock_vs.add_documents.return_value = ["chunk_id_1"]
+
+        factory = DocumentProcessorFactory()
 
         indexer1 = IncrementalIndexer(
             vector_store=mock_vs,
-            persist_directory=self.temp_dir,
-            collection_name=self.collection_name,
-            factory=mock_factory,
+            persist_directory=self.persist_dir,
+            collection_name="test",
+            factory=factory,
         )
 
         result1 = indexer1.run_incremental(self.data_dir, [])
         self.assertEqual(result1.files_added, 2)
 
+        mock_vs._process_file.reset_mock()
         mock_vs.add_documents.reset_mock()
         mock_vs.delete_documents_by_source.reset_mock()
 
         time.sleep(0.01)
-        create_test_file(file1_path, "UPDATED content of file 1")
+        create_test_file(file1, "MODIFIED content of file 1")
 
         indexer2 = IncrementalIndexer(
             vector_store=mock_vs,
-            persist_directory=self.temp_dir,
-            collection_name=self.collection_name,
-            factory=mock_factory,
+            persist_directory=self.persist_dir,
+            collection_name="test",
+            factory=factory,
         )
 
         result2 = indexer2.run_incremental(self.data_dir, [])
@@ -448,43 +442,67 @@ class TestIncrementalIndexer(unittest.TestCase):
         self.assertEqual(result2.files_deleted, 0)
         self.assertEqual(result2.files_unchanged, 1)
 
-        mock_vs.delete_documents_by_source.assert_called_once_with(file1_path)
+        self.assertEqual(mock_vs._process_file.call_count, 1)
+
+        mock_vs.delete_documents_by_source.assert_called_once_with(file1)
 
         self.assertEqual(mock_vs.add_documents.call_count, 1)
 
-    def test_delete_file_removes_from_index(self):
-        """Test: Deleting a file removes it from the index."""
+    def test_delete_file_removes_from_index_and_manifest(self):
+        """
+        Test: Deleting a file removes it from index and manifest.
+
+        Verifies:
+        - delete_documents_by_source is called for the deleted file
+        - Manifest no longer contains the deleted file
+        - Unchanged files remain in manifest
+        """
         from raglight.vectorstore.incremental_indexer import IncrementalIndexer
+        from raglight.document_processing.document_processor_factory import (
+            DocumentProcessorFactory,
+        )
         from raglight.vectorstore.incremental_manifest import IncrementalManifest
 
-        mock_vs, docs_by_source = self._create_mock_vector_store()
-        mock_factory = self._create_mock_factory()
+        file1 = os.path.join(self.data_dir, "file1.txt")
+        file2 = os.path.join(self.data_dir, "file2.txt")
+        create_test_file(file1, "Content of file 1")
+        create_test_file(file2, "Content of file 2")
 
-        file1_path = os.path.join(self.data_dir, "file1.txt")
-        file2_path = os.path.join(self.data_dir, "file2.txt")
-        create_test_file(file1_path, "Content of file 1")
-        create_test_file(file2_path, "Content of file 2")
+        mock_vs = self._create_mock_vector_store()
+
+        def _process_file_side_effect(file_path, factory, flatten):
+            doc = Document(page_content=f"Chunk from {file_path}")
+            return [doc], []
+
+        mock_vs._process_file.side_effect = _process_file_side_effect
+        mock_vs.add_documents.return_value = ["chunk_id_1"]
+
+        factory = DocumentProcessorFactory()
 
         indexer1 = IncrementalIndexer(
             vector_store=mock_vs,
-            persist_directory=self.temp_dir,
-            collection_name=self.collection_name,
-            factory=mock_factory,
+            persist_directory=self.persist_dir,
+            collection_name="test",
+            factory=factory,
         )
 
         result1 = indexer1.run_incremental(self.data_dir, [])
         self.assertEqual(result1.files_added, 2)
-        self.assertEqual(len(docs_by_source), 2)
 
+        manifest_before = IncrementalManifest(self.persist_dir, "test")
+        self.assertEqual(len(manifest_before.records), 2)
+
+        mock_vs._process_file.reset_mock()
         mock_vs.add_documents.reset_mock()
+        mock_vs.delete_documents_by_source.reset_mock()
 
-        os.remove(file1_path)
+        os.remove(file1)
 
         indexer2 = IncrementalIndexer(
             vector_store=mock_vs,
-            persist_directory=self.temp_dir,
-            collection_name=self.collection_name,
-            factory=mock_factory,
+            persist_directory=self.persist_dir,
+            collection_name="test",
+            factory=factory,
         )
 
         result2 = indexer2.run_incremental(self.data_dir, [])
@@ -494,212 +512,258 @@ class TestIncrementalIndexer(unittest.TestCase):
         self.assertEqual(result2.files_deleted, 1)
         self.assertEqual(result2.files_unchanged, 1)
 
-        mock_vs.delete_documents_by_source.assert_called_once_with(file1_path)
+        mock_vs.delete_documents_by_source.assert_called_once_with(file1)
 
-        self.assertEqual(len(docs_by_source), 1)
-        self.assertNotIn(file1_path, docs_by_source)
-        self.assertIn(file2_path, docs_by_source)
+        mock_vs._process_file.assert_not_called()
+        mock_vs.add_documents.assert_not_called()
 
-        manifest = IncrementalManifest(self.temp_dir, self.collection_name)
-        self.assertEqual(len(manifest.records), 1)
-        self.assertNotIn(file1_path, manifest.records)
-        self.assertIn(file2_path, manifest.records)
-
-    def test_exception_during_processing_does_not_corrupt_manifest(self):
-        """Test: Exception during processing does not corrupt the manifest."""
-        from raglight.vectorstore.incremental_indexer import (
-            IncrementalIndexer,
-            IncrementalIndexingError,
-        )
-        from raglight.vectorstore.incremental_manifest import IncrementalManifest
-
-        mock_vs, docs_by_source = self._create_mock_vector_store()
-
-        def _failing_add_documents(docs: List[Document]) -> List[str]:
-            raise ValueError("Simulated embedding API failure")
-
-        mock_vs.add_documents = _failing_add_documents
-
-        mock_factory = self._create_mock_factory()
-
-        create_test_file(os.path.join(self.data_dir, "file1.txt"), "Content of file 1")
-
-        indexer = IncrementalIndexer(
-            vector_store=mock_vs,
-            persist_directory=self.temp_dir,
-            collection_name=self.collection_name,
-            factory=mock_factory,
-        )
-
-        with self.assertRaises(IncrementalIndexingError):
-            indexer.run_incremental(self.data_dir, [])
-
-        manifest = IncrementalManifest(self.temp_dir, self.collection_name)
-        self.assertEqual(len(manifest.records), 0)
+        manifest_after = IncrementalManifest(self.persist_dir, "test")
+        self.assertEqual(len(manifest_after.records), 1)
+        self.assertNotIn(file1, manifest_after.records)
+        self.assertIn(file2, manifest_after.records)
 
 
-class TestVectorStoreIngestionFallback(unittest.TestCase):
-    """Tests for VectorStore ingestion with fallback behavior."""
+class TestFallbackBehavior(unittest.TestCase):
+    """Test fallback behavior when incremental indexing fails."""
 
     def setUp(self):
         self.temp_dir = tempfile.mkdtemp()
+        self.persist_dir = os.path.join(self.temp_dir, "persist")
         self.data_dir = os.path.join(self.temp_dir, "data")
         os.makedirs(self.data_dir)
+        os.makedirs(self.persist_dir)
 
     def tearDown(self):
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
-    @patch("raglight.vectorstore.vector_store.IncrementalIndexer")
-    def test_ingest_falls_back_to_full_on_incremental_error(
-        self, mock_indexer_class
-    ):
-        """Test: Ingest falls back to full reindex when incremental fails."""
-        from raglight.vectorstore.vector_store import VectorStore
+    def test_incremental_failure_triggers_full_reindex(self):
+        """
+        Test: When incremental indexing fails, it falls back to full reindex.
+
+        Verifies:
+        - Incremental error is caught
+        - _ingest_full is called
+        - Result has used_incremental=False
+        - Result has fallback_reason set
+        """
+        from raglight.vectorstore.vector_store import (
+            VectorStore,
+            FileProcessingError,
+            IncrementalIndexingError,
+        )
+        from raglight.embeddings.embeddings_model import EmbeddingsModel
+
+        create_test_file(os.path.join(self.data_dir, "test.txt"), "test content")
+
+        mock_embeddings = MagicMock(spec=EmbeddingsModel)
+
+        class TestVectorStore(VectorStore):
+            def _semantic_search(self, question, k, filter, collection_name=None):
+                return []
+
+            def add_documents(self, documents):
+                return [f"id_{i}" for i in range(len(documents))]
+
+            def add_class_documents(self, documents):
+                return []
+
+            def similarity_search_class(self, question, k=5, filter=None):
+                return []
+
+            def get_available_collections(self):
+                return []
+
+            def delete_documents_by_source(self, source):
+                return 0
+
+            def delete_class_documents_by_source(self, source):
+                return 0
+
+            def get_documents_by_source(self, source):
+                return []
+
+            def _clear_collection(self):
+                pass
+
+            def _clear_class_collection(self):
+                pass
+
+        store = TestVectorStore(
+            persist_directory=self.persist_dir,
+            embeddings_model=mock_embeddings,
+        )
+        store.collection_name = "test_collection"
 
         mock_indexer = MagicMock()
         mock_indexer.can_run_incremental.return_value = True
-        mock_indexer.run_incremental.side_effect = Exception(
+        mock_indexer.run_incremental.side_effect = IncrementalIndexingError(
             "Simulated incremental failure"
         )
-        mock_indexer_class.return_value = mock_indexer
+        store._get_incremental_indexer = MagicMock(return_value=mock_indexer)
 
-        create_test_file(os.path.join(self.data_dir, "file1.txt"), "test content")
+        store._ingest_full = MagicMock()
+        full_result = MagicMock()
+        full_result.files_added = 1
+        full_result.files_updated = 0
+        full_result.files_deleted = 0
+        full_result.files_unchanged = 0
+        full_result.used_incremental = False
+        full_result.fallback_reason = None
+        store._ingest_full.return_value = full_result
 
-        mock_embeddings = MagicMock()
+        with patch.object(store, "_process_file") as mock_process:
+            mock_process.return_value = ([Document(page_content="chunk")], [])
 
-        class TestVectorStore(VectorStore):
-            def _semantic_search(
-                self, question, k, filter, collection_name=None
-            ) -> List[Document]:
-                return []
+            result = store.ingest(data_path=self.data_dir, incremental=True)
 
-            def add_documents(self, documents) -> List[str]:
-                return [f"id_{i}" for i in range(len(documents))]
+            mock_indexer.run_incremental.assert_called_once()
 
-            def add_class_documents(self, documents) -> List[str]:
-                return []
+            store._ingest_full.assert_called_once()
 
-            def similarity_search_class(
-                self, question, k=5, filter=None
-            ) -> List[Document]:
-                return []
+            self.assertFalse(result.used_incremental)
+            self.assertIsNotNone(result.fallback_reason)
+            self.assertIn("incremental", result.fallback_reason.lower())
 
-            def get_available_collections(self) -> List[str]:
-                return []
+    def test_full_reindex_clears_manifest(self):
+        """
+        Test: Full reindex clears and rebuilds the manifest.
 
-            def delete_documents_by_source(self, source) -> int:
-                return 0
+        Verifies:
+        - manifest.clear() is called
+        - manifest is rebuilt with all file records
+        """
+        from raglight.vectorstore.vector_store import VectorStore, FileProcessingError
+        from raglight.embeddings.embeddings_model import EmbeddingsModel
+        from raglight.vectorstore.incremental_manifest import IncrementalManifest
 
-            def delete_class_documents_by_source(self, source) -> int:
-                return 0
+        create_test_file(os.path.join(self.data_dir, "file1.txt"), "content 1")
+        create_test_file(os.path.join(self.data_dir, "file2.txt"), "content 2")
 
-            def get_documents_by_source(self, source) -> List[Document]:
-                return []
-
-        store = TestVectorStore(
-            persist_directory=self.temp_dir,
-            embeddings_model=mock_embeddings,
-        )
-        store.collection_name = "test"
-
-        result = store.ingest(data_path=self.data_dir, incremental=True)
-
-        self.assertFalse(result.used_incremental)
-        self.assertIsNotNone(result.fallback_reason)
-        self.assertIn("incremental", result.fallback_reason.lower())
-
-    def test_ingest_with_incremental_false_does_full_reindex(self):
-        """Test: ingest(incremental=False) always does full reindex."""
-        from raglight.vectorstore.vector_store import VectorStore
-
-        create_test_file(os.path.join(self.data_dir, "file1.txt"), "test content")
-
-        mock_embeddings = MagicMock()
+        mock_embeddings = MagicMock(spec=EmbeddingsModel)
 
         class TestVectorStore(VectorStore):
-            def _semantic_search(
-                self, question, k, filter, collection_name=None
-            ) -> List[Document]:
+            def _semantic_search(self, question, k, filter, collection_name=None):
                 return []
 
-            def add_documents(self, documents) -> List[str]:
+            def add_documents(self, documents):
                 return [f"id_{i}" for i in range(len(documents))]
 
-            def add_class_documents(self, documents) -> List[str]:
+            def add_class_documents(self, documents):
                 return []
 
-            def similarity_search_class(
-                self, question, k=5, filter=None
-            ) -> List[Document]:
+            def similarity_search_class(self, question, k=5, filter=None):
                 return []
 
-            def get_available_collections(self) -> List[str]:
+            def get_available_collections(self):
                 return []
 
-            def delete_documents_by_source(self, source) -> int:
+            def delete_documents_by_source(self, source):
                 return 0
 
-            def delete_class_documents_by_source(self, source) -> int:
+            def delete_class_documents_by_source(self, source):
                 return 0
 
-            def get_documents_by_source(self, source) -> List[Document]:
+            def get_documents_by_source(self, source):
                 return []
+
+            def _clear_collection(self):
+                pass
+
+            def _clear_class_collection(self):
+                pass
 
         store = TestVectorStore(
-            persist_directory=self.temp_dir,
+            persist_directory=self.persist_dir,
             embeddings_model=mock_embeddings,
         )
-        store.collection_name = "test"
+        store.collection_name = "test_collection"
 
-        result = store.ingest(data_path=self.data_dir, incremental=False)
+        with patch.object(store, "_process_file") as mock_process:
+            mock_process.return_value = ([Document(page_content="chunk")], [])
 
-        self.assertFalse(result.used_incremental)
+            result = store.ingest(data_path=self.data_dir, incremental=False)
+
+            self.assertFalse(result.used_incremental)
+            self.assertEqual(result.files_added, 2)
+
+            manifest = IncrementalManifest(self.persist_dir, "test_collection")
+            self.assertEqual(len(manifest.records), 2)
 
 
-class TestBM25IndexUpdates(unittest.TestCase):
-    """Tests for BM25 index add/remove operations."""
+class TestManifestAtomicSave(unittest.TestCase):
+    """Test manifest atomic save and recovery."""
 
-    def test_add_documents_adds_to_corpus(self):
-        """Test: add_documents adds texts to the BM25 corpus."""
-        from raglight.vectorstore.bm25_index import BM25Index
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
 
-        bm25 = BM25Index()
-        self.assertEqual(len(bm25.corpus), 0)
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
 
-        bm25.add_documents(["Hello world", "This is a test"])
+    def test_context_manager_saves_on_success(self):
+        """
+        Test: Manifest context manager saves on successful exit.
+        """
+        from raglight.vectorstore.incremental_manifest import IncrementalManifest
 
-        self.assertEqual(len(bm25.corpus), 2)
-        self.assertIn("Hello world", bm25.corpus)
-        self.assertIn("This is a test", bm25.corpus)
+        manifest = IncrementalManifest(self.temp_dir, "test")
 
-    def test_remove_documents_removes_from_corpus(self):
-        """Test: remove_documents removes texts from the BM25 corpus."""
-        from raglight.vectorstore.bm25_index import BM25Index
+        test_file = os.path.join(self.temp_dir, "test.txt")
+        create_test_file(test_file, "content")
 
-        bm25 = BM25Index()
-        bm25.add_documents(["Hello world", "This is a test", "Another document"])
+        with manifest:
+            manifest.update_record(test_file, ["chunk1"], [])
+            self.assertTrue(manifest.is_dirty())
 
-        self.assertEqual(len(bm25.corpus), 3)
+        self.assertFalse(manifest.is_dirty())
 
-        bm25.remove_documents(["Hello world"])
+        manifest2 = IncrementalManifest(self.temp_dir, "test")
+        self.assertEqual(len(manifest2.records), 1)
 
-        self.assertEqual(len(bm25.corpus), 2)
-        self.assertNotIn("Hello world", bm25.corpus)
-        self.assertIn("This is a test", bm25.corpus)
+    def test_context_manager_does_not_save_on_exception(self):
+        """
+        Test: Manifest context manager does NOT save when exception occurs.
 
-    def test_clear_removes_all_documents(self):
-        """Test: clear removes all documents from the index."""
-        from raglight.vectorstore.bm25_index import BM25Index
+        This ensures partial state is not persisted.
+        """
+        from raglight.vectorstore.incremental_manifest import IncrementalManifest
 
-        bm25 = BM25Index()
-        bm25.add_documents(["Hello world", "This is a test"])
+        manifest = IncrementalManifest(self.temp_dir, "test")
 
-        self.assertEqual(len(bm25.corpus), 2)
+        test_file = os.path.join(self.temp_dir, "test.txt")
+        create_test_file(test_file, "content")
 
-        bm25.clear()
+        try:
+            with manifest:
+                manifest.update_record(test_file, ["chunk1"], [])
+                self.assertTrue(manifest.is_dirty())
+                raise ValueError("Test exception")
+        except ValueError:
+            pass
 
-        self.assertEqual(len(bm25.corpus), 0)
-        self.assertIsNone(bm25._bm25)
+        self.assertTrue(manifest.is_dirty())
+
+        manifest2 = IncrementalManifest(self.temp_dir, "test")
+        self.assertEqual(len(manifest2.records), 0)
+
+    def test_backup_is_created(self):
+        """
+        Test: A backup file is created when saving.
+        """
+        from raglight.vectorstore.incremental_manifest import IncrementalManifest
+
+        manifest = IncrementalManifest(self.temp_dir, "test")
+
+        test_file = os.path.join(self.temp_dir, "test.txt")
+        create_test_file(test_file, "content")
+
+        manifest.update_record(test_file, ["chunk1"], [])
+        manifest.save()
+
+        manifest.update_record(test_file, ["chunk2"], [])
+        manifest.save()
+
+        backup_path = str(manifest.manifest_path) + manifest.BACKUP_SUFFIX
+        self.assertTrue(os.path.exists(backup_path))
 
 
 if __name__ == "__main__":

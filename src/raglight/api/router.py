@@ -5,7 +5,7 @@ import os
 import shutil
 import tempfile
 import threading
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
@@ -16,7 +16,11 @@ from ..document_processing.document_processor_factory import DocumentProcessorFa
 from ..models.data_source_model import GitHubSource
 from ..rag.builder import Builder
 from ..scrapper.github_scrapper import GithubScrapper
-from ..vectorstore.vector_store import IngestionResult
+from ..vectorstore.vector_store import (
+    FileProcessingError,
+    IngestionResult,
+    VectorStore,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -80,25 +84,160 @@ def _ingestion_result_to_stats(result: IngestionResult) -> IngestionStats:
     )
 
 
-def _create_temp_dir_for_files(file_paths: List[str]) -> str:
-    """Create a temporary directory and symlink/copy files into it."""
-    tmp_dir = tempfile.mkdtemp(prefix="raglight_ingest_")
+def _ingest_single_file_with_incremental(
+    vector_store: VectorStore,
+    file_path: str,
+    factory: DocumentProcessorFactory,
+    incremental: bool = True,
+) -> Tuple[int, bool, Optional[str]]:
+    """
+    Ingest a single file with optional incremental indexing support.
+
+    This function:
+    1. Keeps the original file path as source
+    2. Checks manifest for incremental indexing (if enabled)
+    3. Updates manifest after successful processing
+    4. Handles errors properly
+
+    Returns:
+        Tuple of (status_code, is_unchanged, error_message)
+        - status_code: 0 = skipped, 1 = added/updated, -1 = failed
+        - is_unchanged: True if file was unchanged (skipped due to incremental)
+        - error_message: Error message if failed
+    """
+    indexer = vector_store._get_incremental_indexer()
+    manifest = indexer.get_manifest() if indexer else None
+
+    if incremental and manifest:
+        file_info = manifest.get_file_info(file_path)
+        if file_info:
+            record = manifest.get_record(file_path)
+            if record:
+                has_changed = manifest._file_has_changed(file_path, file_info)
+                if not has_changed:
+                    logger.info(f"File unchanged, skipping: {file_path}")
+                    return (0, True, None)
+
     try:
-        for fp in file_paths:
-            if not os.path.isfile(fp):
-                continue
-            basename = os.path.basename(fp)
-            dest = os.path.join(tmp_dir, basename)
-            counter = 1
-            while os.path.exists(dest):
-                name, ext = os.path.splitext(basename)
-                dest = os.path.join(tmp_dir, f"{name}_{counter}{ext}")
-                counter += 1
-            shutil.copy2(fp, dest)
-        return tmp_dir
-    except Exception:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise
+        chunks, classes = vector_store._process_file(
+            file_path, factory, vector_store._flatten_metadata
+        )
+
+        if incremental and manifest:
+            existing_record = manifest.get_record(file_path)
+            if existing_record:
+                try:
+                    vector_store.delete_documents_by_source(file_path)
+                    vector_store.delete_class_documents_by_source(file_path)
+                except Exception as e:
+                    logger.warning(f"Failed to remove old version of {file_path}: {e}")
+
+        chunk_ids: List[str] = []
+        class_chunk_ids: List[str] = []
+
+        if chunks:
+            chunk_ids = vector_store.add_documents(chunks)
+        if classes:
+            class_chunk_ids = vector_store.add_class_documents(classes)
+
+        if incremental and manifest:
+            manifest.update_record(
+                file_path=file_path,
+                chunk_ids=chunk_ids,
+                class_chunk_ids=class_chunk_ids,
+            )
+            try:
+                manifest.save()
+            except Exception as e:
+                logger.error(f"Failed to save manifest after processing {file_path}: {e}")
+
+        logger.info(f"Successfully processed: {file_path}")
+        return (1, False, None)
+
+    except FileProcessingError as e:
+        logger.error(f"Failed to process {file_path}: {e}")
+
+        if incremental and manifest:
+            manifest.update_record(
+                file_path=file_path,
+                chunk_ids=[],
+                class_chunk_ids=[],
+                error_message=str(e),
+            )
+            try:
+                manifest.save()
+            except Exception:
+                pass
+
+        return (-1, False, str(e))
+
+    except Exception as e:
+        logger.error(f"Unexpected error processing {file_path}: {e}")
+        return (-1, False, str(e))
+
+
+def _ingest_file_paths(
+    vector_store: VectorStore,
+    file_paths: List[str],
+    incremental: bool = True,
+) -> Dict[str, Any]:
+    """
+    Ingest specific file paths with proper incremental indexing support.
+
+    IMPORTANT: This function keeps the original file paths as source,
+    so the manifest will correctly track these files for future incremental updates.
+
+    Args:
+        vector_store: The vector store instance
+        file_paths: List of file paths to ingest
+        incremental: Whether to use incremental indexing
+
+    Returns:
+        Dictionary with statistics
+    """
+    factory = DocumentProcessorFactory(
+        custom_processors=getattr(vector_store, "custom_processors", {})
+    )
+
+    missing = [fp for fp in file_paths if not os.path.isfile(fp)]
+    if missing:
+        raise ValueError(f"Files not found: {missing}")
+
+    files_added = 0
+    files_unchanged = 0
+    files_failed = 0
+    first_error: Optional[str] = None
+
+    for file_path in file_paths:
+        status, is_unchanged, error_msg = _ingest_single_file_with_incremental(
+            vector_store=vector_store,
+            file_path=file_path,
+            factory=factory,
+            incremental=incremental,
+        )
+
+        if is_unchanged:
+            files_unchanged += 1
+        elif status == 1:
+            files_added += 1
+        elif status == -1:
+            files_failed += 1
+            if first_error is None:
+                first_error = error_msg
+
+    logger.info(
+        f"Ingested {len(file_paths)} files: "
+        f"{files_added} added/updated, {files_unchanged} unchanged, {files_failed} failed"
+    )
+
+    return {
+        "files_added": files_added,
+        "files_updated": 0,
+        "files_deleted": 0,
+        "files_unchanged": files_unchanged,
+        "used_incremental": incremental,
+        "fallback_reason": first_error,
+    }
 
 
 def create_router() -> APIRouter:
@@ -161,16 +300,16 @@ def create_router() -> APIRouter:
         from ..config.settings import Settings
         ignore_folders = body.ignore_folders or Settings.DEFAULT_IGNORE_FOLDERS
 
-        def _do_ingest() -> Dict[str, Any]:
-            total_stats: Dict[str, Any] = {
-                "files_added": 0,
-                "files_updated": 0,
-                "files_deleted": 0,
-                "files_unchanged": 0,
-                "used_incremental": body.incremental,
-                "fallback_reason": None,
-            }
+        total_stats: Dict[str, Any] = {
+            "files_added": 0,
+            "files_updated": 0,
+            "files_deleted": 0,
+            "files_unchanged": 0,
+            "used_incremental": body.incremental,
+            "fallback_reason": None,
+        }
 
+        def _do_ingest() -> Dict[str, Any]:
             if body.data_path:
                 logger.info(f"Ingesting from data_path: {body.data_path}")
                 result = vector_store.ingest(
@@ -188,22 +327,15 @@ def create_router() -> APIRouter:
 
             if body.file_paths:
                 logger.info(f"Ingesting {len(body.file_paths)} specific files")
-                tmp_dir = _create_temp_dir_for_files(body.file_paths)
-                try:
-                    result = vector_store.ingest(
-                        data_path=tmp_dir,
-                        ignore_folders=ignore_folders,
-                        incremental=body.incremental,
-                    )
-                    total_stats["files_added"] += result.files_added
-                    total_stats["files_updated"] += result.files_updated
-                    total_stats["files_deleted"] += result.files_deleted
-                    total_stats["files_unchanged"] += result.files_unchanged
-                    if not result.used_incremental:
-                        total_stats["used_incremental"] = False
-                        total_stats["fallback_reason"] = result.fallback_reason
-                finally:
-                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                file_stats = _ingest_file_paths(
+                    vector_store=vector_store,
+                    file_paths=body.file_paths,
+                    incremental=body.incremental,
+                )
+                total_stats["files_added"] += file_stats["files_added"]
+                total_stats["files_updated"] += file_stats["files_updated"]
+                total_stats["files_deleted"] += file_stats["files_deleted"]
+                total_stats["files_unchanged"] += file_stats["files_unchanged"]
 
             if body.github_url:
                 logger.info(f"Ingesting from GitHub: {body.github_url}")
@@ -271,6 +403,16 @@ def create_router() -> APIRouter:
         files: List[UploadFile] = File(...),
         incremental: bool = True,
     ):
+        """
+        Ingest uploaded files.
+
+        NOTE: Uploaded files are saved to a temporary directory for processing.
+        Since they don't have a persistent original path, incremental indexing
+        for future runs will not work (the temporary path won't exist).
+
+        For proper incremental indexing, use the data_path or file_paths parameters
+        with persistent file locations.
+        """
         if not files:
             raise HTTPException(status_code=400, detail="No files provided")
 
@@ -285,11 +427,13 @@ def create_router() -> APIRouter:
         def _do_upload() -> Dict[str, Any]:
             tmp_dir = tempfile.mkdtemp(prefix="raglight_upload_")
             try:
+                file_paths: List[str] = []
                 for filename, content in saved:
                     dest = os.path.join(tmp_dir, filename)
                     os.makedirs(os.path.dirname(dest), exist_ok=True)
                     with open(dest, "wb") as f:
                         f.write(content)
+                    file_paths.append(dest)
 
                 from ..config.settings import Settings
                 result = vector_store.ingest(
@@ -312,7 +456,7 @@ def create_router() -> APIRouter:
             stats = await run_in_threadpool(_do_upload)
             names = ", ".join(name for name, _ in saved)
             return IngestResponse(
-                message=f"Ingested {len(saved)} file(s): {names}",
+                message=f"Ingested {len(saved)} file(s): {names}\n(Note: Uploaded files use temporary paths. For incremental indexing, use data_path or file_paths with persistent locations.)",
                 stats=IngestionStats(**stats),
             )
         except Exception as e:

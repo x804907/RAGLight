@@ -247,6 +247,45 @@ class ChromaVS(VectorStore):
         return found_docs
 
     @override
+    def _clear_collection(self) -> None:
+        """
+        Clear all documents from the main collection.
+
+        For ChromaDB, we delete and recreate the collection to ensure
+        all old data is removed.
+        """
+        try:
+            self.client.delete_collection(self.collection_name)
+            logging.info(f"Deleted main collection: {self.collection_name}")
+        except Exception as e:
+            logging.warning(f"Collection {self.collection_name} may not exist: {e}")
+
+        self.collection = self.client.get_or_create_collection(
+            name=self.collection_name, embedding_function=self.embedding_function
+        )
+        logging.info(f"Recreated main collection: {self.collection_name}")
+
+    @override
+    def _clear_class_collection(self) -> None:
+        """
+        Clear all documents from the class collection.
+
+        For ChromaDB, we delete and recreate the collection to ensure
+        all old data is removed.
+        """
+        class_collection_name = f"{self.collection_name}_classes"
+        try:
+            self.client.delete_collection(class_collection_name)
+            logging.info(f"Deleted class collection: {class_collection_name}")
+        except Exception as e:
+            logging.warning(f"Collection {class_collection_name} may not exist: {e}")
+
+        self.collection_classes = self.client.get_or_create_collection(
+            name=class_collection_name, embedding_function=self.embedding_function
+        )
+        logging.info(f"Recreated class collection: {class_collection_name}")
+
+    @override
     def get_available_collections(self) -> List[str]:
         try:
             collections = self.client.list_collections()
