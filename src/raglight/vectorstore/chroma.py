@@ -172,9 +172,22 @@ class ChromaVS(VectorStore):
                 if results["metadatas"]
                 else [{}] * len(docs_list)
             )
-            for text, meta in zip(docs_list, metas_list):
+            distances_list = (
+                results["distances"][0]
+                if results.get("distances")
+                else [None] * len(docs_list)
+            )
+
+            for text, meta, distance in zip(docs_list, metas_list, distances_list):
                 safe_meta = meta if isinstance(meta, dict) else {}
-                found_docs.append(Document(page_content=text, metadata=safe_meta))
+                new_meta = dict(safe_meta)
+
+                if distance is not None:
+                    new_meta["_retrieval_distance"] = float(distance)
+                    retrieval_score = 1.0 / (1.0 + float(distance)) if float(distance) >= 0 else 0.0
+                    new_meta["_retrieval_score"] = retrieval_score
+
+                found_docs.append(Document(page_content=text, metadata=new_meta))
 
         return found_docs
 
