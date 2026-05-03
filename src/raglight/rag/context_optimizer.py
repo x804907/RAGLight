@@ -11,6 +11,7 @@ from langchain_core.documents import Document
 logger = logging.getLogger(__name__)
 
 SCORE_KEY_RERANK = "_rerank_score"
+SCORE_KEY_RETRIEVAL = "_retrieval_score"
 SOURCE_KEY = "source"
 UNKNOWN_SOURCE = "_unknown_"
 
@@ -46,7 +47,14 @@ class ContextOptimizer:
     HIGH_SIMILARITY_THRESHOLD = 0.85
     ADJACENT_OVERLAP_MIN_CHARS = 50
     SCORE_SOURCE_RERANK = "rerank"
+    SCORE_SOURCE_RETRIEVAL = "retrieval"
     SCORE_SOURCE_RETRIEVAL_ORDER = "retrieval_order"
+
+    SCORE_PRIORITY = {
+        SCORE_SOURCE_RERANK: 3,
+        SCORE_SOURCE_RETRIEVAL: 2,
+        SCORE_SOURCE_RETRIEVAL_ORDER: 1,
+    }
 
     def __init__(self, enable: Optional[bool] = None):
         if enable is None:
@@ -94,10 +102,14 @@ class ContextOptimizer:
 
         for i, doc in enumerate(documents):
             rerank_score = doc.metadata.get(SCORE_KEY_RERANK)
+            retrieval_score = doc.metadata.get(SCORE_KEY_RETRIEVAL)
 
             if rerank_score is not None and isinstance(rerank_score, (int, float)):
                 score = float(rerank_score)
                 score_source = self.SCORE_SOURCE_RERANK
+            elif retrieval_score is not None and isinstance(retrieval_score, (int, float)):
+                score = float(retrieval_score)
+                score_source = self.SCORE_SOURCE_RETRIEVAL
             else:
                 score = float(doc_count - i)
                 score_source = self.SCORE_SOURCE_RETRIEVAL_ORDER
@@ -259,18 +271,27 @@ class ContextOptimizer:
                 source_groups[source] = []
             source_groups[source].append(chunk)
 
-        source_metrics: Dict[str, Tuple[float, float, int]] = {}
+        source_metrics: Dict[str, Tuple[float, float, float, float, int]] = {}
         for source, source_chunks in source_groups.items():
             max_score = max(chunk.score for chunk in source_chunks)
             avg_score = sum(chunk.score for chunk in source_chunks) / len(source_chunks)
             min_original_index = min(chunk.original_index for chunk in source_chunks)
 
+            max_score_priority = max(
+                self.SCORE_PRIORITY.get(c.score_source, 0) for c in source_chunks
+            )
+
             has_rerank_score = any(
                 c.score_source == self.SCORE_SOURCE_RERANK for c in source_chunks
+            )
+            has_retrieval_score = any(
+                c.score_source == self.SCORE_SOURCE_RETRIEVAL for c in source_chunks
             )
 
             source_metrics[source] = (
                 float(has_rerank_score),
+                float(has_retrieval_score),
+                max_score_priority,
                 max_score,
                 avg_score,
                 -min_original_index,
@@ -288,6 +309,7 @@ class ContextOptimizer:
             source_chunks_sorted = sorted(
                 source_chunks,
                 key=lambda c: (
+                    -self.SCORE_PRIORITY.get(c.score_source, 0),
                     -c.score,
                     c.original_index,
                 ),
@@ -296,7 +318,8 @@ class ContextOptimizer:
 
         if logger.isEnabledFor(logging.DEBUG):
             order_info = [
-                f"{c.source}#{c.original_index}(score={c.score:.4f})" for c in result
+                f"{c.source}#{c.original_index}(score={c.score:.4f},src={c.score_source})"
+                for c in result
             ]
             logger.debug(f"Final chunk order: {order_info}")
 

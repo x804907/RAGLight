@@ -148,7 +148,12 @@ class QdrantVS(VectorStore):
         for hit in results:
             payload = hit.payload or {}
             page_content = payload.pop("page_content", "")
-            docs.append(Document(page_content=page_content, metadata=payload))
+            new_meta = dict(payload)
+
+            if hasattr(hit, "score") and hit.score is not None:
+                new_meta["_retrieval_score"] = float(hit.score)
+
+            docs.append(Document(page_content=page_content, metadata=new_meta))
         return docs
 
     @override
