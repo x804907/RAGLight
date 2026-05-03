@@ -183,17 +183,55 @@ class RAG:
 
         Returns:
             Dict[str, List[Document]]: A dictionary containing the reranked documents under the key 'context'.
+                Documents retain their original metadata and have '_rerank_score' added.
         """
         try:
             question = state["question"]
             docs = state["context"]
             doc_texts = [doc.page_content for doc in docs]
 
-            ranked_texts = self.cross_encoder.predict(
-                question, doc_texts, int(self.k / 4)
-            )
+            try:
+                ranked_results = self.cross_encoder.predict_with_details(
+                    question, doc_texts, int(self.k / 4)
+                )
 
-            ranked_docs = [Document(page_content=text) for text in ranked_texts]
+                ranked_docs = []
+                for result in ranked_results:
+                    original_doc = docs[result.corpus_id]
+                    new_metadata = dict(original_doc.metadata)
+                    new_metadata["_rerank_score"] = result.score
+                    new_metadata["_rerank_rank"] = len(ranked_docs)
+                    ranked_docs.append(
+                        Document(page_content=result.text, metadata=new_metadata)
+                    )
+
+            except NotImplementedError:
+                logger.warning(
+                    "CrossEncoder does not implement predict_with_details, "
+                    "falling back to basic rerank (metadata may be incomplete)"
+                )
+                ranked_texts = self.cross_encoder.predict(
+                    question, doc_texts, int(self.k / 4)
+                )
+
+                text_to_docs: Dict[str, List[Document]] = {}
+                for doc in docs:
+                    text = doc.page_content
+                    if text not in text_to_docs:
+                        text_to_docs[text] = []
+                    text_to_docs[text].append(doc)
+
+                ranked_docs = []
+                for text in ranked_texts:
+                    if text in text_to_docs and text_to_docs[text]:
+                        original_doc = text_to_docs[text].pop(0)
+                        new_metadata = dict(original_doc.metadata)
+                        new_metadata["_rerank_fallback"] = True
+                        ranked_docs.append(
+                            Document(page_content=text, metadata=new_metadata)
+                        )
+                    else:
+                        ranked_docs.append(Document(page_content=text, metadata={}))
 
         except Exception as e:
             logger.warning(f"Reranking failed: {e}")

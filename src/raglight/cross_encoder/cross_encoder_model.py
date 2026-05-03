@@ -1,6 +1,14 @@
 from __future__ import annotations
 from abc import ABC, abstractmethod
-from typing import Any, List
+from dataclasses import dataclass
+from typing import Any, List, Optional
+
+
+@dataclass
+class RerankResult:
+    corpus_id: int
+    score: float
+    text: str
 
 
 class CrossEncoderModel(ABC):
@@ -61,3 +69,27 @@ class CrossEncoderModel(ABC):
             List[str]: The top_k re-ranked document texts.
         """
         pass
+
+    def predict_with_details(
+        self, query: str, documents: List[str], top_k: int
+    ) -> List[RerankResult]:
+        """
+        Re-ranks documents and returns detailed results including corpus_id and score.
+
+        This method preserves the original index (corpus_id) and relevance score,
+        which is essential for:
+        - Retaining original document metadata after reranking
+        - Using true scores for subsequent optimization (deduplication, sorting)
+
+        Args:
+            query (str): The input query.
+            documents (List[str]): The list of document texts to rank.
+            top_k (int): The number of top results to return.
+
+        Returns:
+            List[RerankResult]: List of rerank results with corpus_id, score, and text.
+                corpus_id is the original index in the input documents list.
+        """
+        raise NotImplementedError(
+            f"{self.__class__.__name__} does not implement predict_with_details"
+        )
