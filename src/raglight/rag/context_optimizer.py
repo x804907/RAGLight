@@ -10,16 +10,22 @@ from langchain_core.documents import Document
 
 logger = logging.getLogger(__name__)
 
+SCORE_KEY_RERANK = "_rerank_score"
+SOURCE_KEY = "source"
+UNKNOWN_SOURCE = "_unknown_"
+
 
 @dataclass
 class ChunkInfo:
     doc: Document
     original_index: int
-    similarity_score: float = 0.0
+    score: float
+    score_source: str
 
     @property
     def source(self) -> str:
-        return self.doc.metadata.get("source", "")
+        s = self.doc.metadata.get(SOURCE_KEY, "")
+        return s if s else UNKNOWN_SOURCE
 
     @property
     def content(self) -> str:
@@ -39,6 +45,8 @@ class ContextOptimizer:
     DUPLICATE_THRESHOLD = 0.95
     HIGH_SIMILARITY_THRESHOLD = 0.85
     ADJACENT_OVERLAP_MIN_CHARS = 50
+    SCORE_SOURCE_RERANK = "rerank"
+    SCORE_SOURCE_RETRIEVAL_ORDER = "retrieval_order"
 
     def __init__(self, enable: Optional[bool] = None):
         if enable is None:
@@ -57,10 +65,13 @@ class ContextOptimizer:
             return []
 
         try:
-            chunks = [
-                ChunkInfo(doc=doc, original_index=i, similarity_score=len(documents) - i)
-                for i, doc in enumerate(documents)
-            ]
+            chunks = self._build_chunks_with_scores(documents)
+
+            if logger.isEnabledFor(logging.DEBUG):
+                score_types = {}
+                for chunk in chunks:
+                    score_types[chunk.score_source] = score_types.get(chunk.score_source, 0) + 1
+                logger.debug(f"Chunk scores: {score_types}")
 
             chunks = self._deduplicate(chunks)
 
@@ -71,21 +82,55 @@ class ContextOptimizer:
             return [chunk.doc for chunk in chunks]
 
         except Exception as e:
-            logger.warning(f"Context optimization failed, falling back to original: {e}")
+            logger.warning(
+                f"Context optimization failed, falling back to original. Error: {e}",
+                exc_info=True,
+            )
             return documents
+
+    def _build_chunks_with_scores(self, documents: List[Document]) -> List[ChunkInfo]:
+        chunks: List[ChunkInfo] = []
+        doc_count = len(documents)
+
+        for i, doc in enumerate(documents):
+            rerank_score = doc.metadata.get(SCORE_KEY_RERANK)
+
+            if rerank_score is not None and isinstance(rerank_score, (int, float)):
+                score = float(rerank_score)
+                score_source = self.SCORE_SOURCE_RERANK
+            else:
+                score = float(doc_count - i)
+                score_source = self.SCORE_SOURCE_RETRIEVAL_ORDER
+
+            chunks.append(
+                ChunkInfo(
+                    doc=doc,
+                    original_index=i,
+                    score=score,
+                    score_source=score_source,
+                )
+            )
+
+        return chunks
 
     def _deduplicate(self, chunks: List[ChunkInfo]) -> List[ChunkInfo]:
         if not chunks:
             return []
 
-        seen_hashes: Dict[str, ChunkInfo] = {}
-        result: List[ChunkInfo] = []
+        sorted_by_score = sorted(chunks, key=lambda c: c.score, reverse=True)
 
-        for chunk in chunks:
+        seen_hashes: Dict[str, ChunkInfo] = {}
+        kept: List[ChunkInfo] = []
+
+        for chunk in sorted_by_score:
             content_hash = chunk.content_hash
 
             if content_hash in seen_hashes:
-                logger.debug(f"Removing exact duplicate chunk from source: {chunk.source}")
+                existing = seen_hashes[content_hash]
+                logger.debug(
+                    f"Removing exact duplicate: "
+                    f"source={chunk.source}, existing_source={existing.source}"
+                )
                 continue
 
             is_duplicate = False
@@ -93,16 +138,18 @@ class ContextOptimizer:
                 similarity = chunk.content_similarity(seen_chunk)
                 if similarity >= self.DUPLICATE_THRESHOLD:
                     logger.debug(
-                        f"Removing near-duplicate chunk (similarity={similarity:.2f}) "
-                        f"from source: {chunk.source}"
+                        f"Removing near-duplicate (similarity={similarity:.2f}): "
+                        f"source={chunk.source}, score={chunk.score:.4f}, "
+                        f"kept_source={seen_chunk.source}, kept_score={seen_chunk.score:.4f}"
                     )
                     is_duplicate = True
                     break
 
             if not is_duplicate:
                 seen_hashes[content_hash] = chunk
-                result.append(chunk)
+                kept.append(chunk)
 
+        result = sorted(kept, key=lambda c: c.original_index)
         return result
 
     def _merge_adjacent(self, chunks: List[ChunkInfo]) -> List[ChunkInfo]:
@@ -116,10 +163,17 @@ class ContextOptimizer:
                 source_groups[source] = []
             source_groups[source].append(chunk)
 
+        for source in source_groups:
+            source_groups[source].sort(key=lambda c: c.original_index)
+
         result: List[ChunkInfo] = []
 
         for source, source_chunks in source_groups.items():
             if len(source_chunks) < 2:
+                result.extend(source_chunks)
+                continue
+
+            if source == UNKNOWN_SOURCE:
                 result.extend(source_chunks)
                 continue
 
@@ -133,20 +187,41 @@ class ContextOptimizer:
                     overlap = self._find_overlap(current.content, next_chunk.content)
 
                     if overlap:
-                        merged_content = current.content + next_chunk.content[len(overlap) :]
+                        merged_content = current.content + next_chunk.content[len(overlap):]
+
+                        merged_metadata = dict(current.doc.metadata)
+                        for key, value in next_chunk.doc.metadata.items():
+                            if key not in merged_metadata:
+                                merged_metadata[key] = value
+
+                        merged_metadata["_merged"] = True
+                        merged_metadata["_merged_from_indices"] = [
+                            current.original_index,
+                            next_chunk.original_index,
+                        ]
+
                         merged_doc = Document(
                             page_content=merged_content,
-                            metadata={**current.doc.metadata},
+                            metadata=merged_metadata,
                         )
+
                         merged_chunk = ChunkInfo(
                             doc=merged_doc,
                             original_index=min(current.original_index, next_chunk.original_index),
-                            similarity_score=max(current.similarity_score, next_chunk.similarity_score),
+                            score=max(current.score, next_chunk.score),
+                            score_source=(
+                                current.score_source
+                                if current.score >= next_chunk.score
+                                else next_chunk.score_source
+                            ),
                         )
+
                         logger.debug(
-                            f"Merged adjacent chunks from source: {source}, "
-                            f"overlap length: {len(overlap)}"
+                            f"Merged adjacent chunks: source={source}, "
+                            f"overlap_len={len(overlap)}, "
+                            f"indices=[{current.original_index}, {next_chunk.original_index}]"
                         )
+
                         merged.append(merged_chunk)
                         i += 2
                         continue
@@ -184,15 +259,26 @@ class ContextOptimizer:
                 source_groups[source] = []
             source_groups[source].append(chunk)
 
-        source_scores: Dict[str, float] = {}
+        source_metrics: Dict[str, Tuple[float, float, int]] = {}
         for source, source_chunks in source_groups.items():
-            max_score = max(chunk.similarity_score for chunk in source_chunks)
+            max_score = max(chunk.score for chunk in source_chunks)
+            avg_score = sum(chunk.score for chunk in source_chunks) / len(source_chunks)
             min_original_index = min(chunk.original_index for chunk in source_chunks)
-            source_scores[source] = (max_score, -min_original_index)
+
+            has_rerank_score = any(
+                c.score_source == self.SCORE_SOURCE_RERANK for c in source_chunks
+            )
+
+            source_metrics[source] = (
+                float(has_rerank_score),
+                max_score,
+                avg_score,
+                -min_original_index,
+            )
 
         sorted_sources = sorted(
-            source_scores.keys(),
-            key=lambda s: source_scores[s],
+            source_metrics.keys(),
+            key=lambda s: source_metrics[s],
             reverse=True,
         )
 
@@ -201,9 +287,18 @@ class ContextOptimizer:
             source_chunks = source_groups[source]
             source_chunks_sorted = sorted(
                 source_chunks,
-                key=lambda c: (c.original_index, -c.similarity_score),
+                key=lambda c: (
+                    -c.score,
+                    c.original_index,
+                ),
             )
             result.extend(source_chunks_sorted)
+
+        if logger.isEnabledFor(logging.DEBUG):
+            order_info = [
+                f"{c.source}#{c.original_index}(score={c.score:.4f})" for c in result
+            ]
+            logger.debug(f"Final chunk order: {order_info}")
 
         return result
 
